@@ -21,8 +21,8 @@ KSeF. Plany: generator JPK_V7M, ryczałt i PIT-28, e-Deklaracje, ZUS (KEDU). Uż
   commitowanych plikach. W testach używaj fikcyjnego NIP-u `1234563218` (poprawna suma kontrolna) albo NIP-ów
   firm publicznych (ORLEN `7740001454`, Orange `5260250995`). Historia była już raz przepisywana, żeby usunąć
   prawdziwy NIP.
-- **Commit tylko na prośbę.** Wiadomości po polsku w stylu `Obszar: co zrobiono`, z listą punktów. Repo nie ma
-  remote'a.
+- **Commit i push tylko na prośbę.** Wiadomości po polsku w stylu `Obszar: co zrobiono`, z listą punktów. Repo jest
+  **publiczne** (github.com/mrk-its/pltax): wszystko, co trafia do gita, jest jawne.
 - **Produkcja KSeF:** `ksef send --env prod` wystawia fakturę z mocą prawną, cofnąć ją można tylko korektą. Nigdy nie
   wysyłaj na prod bez wyraźnej zgody użytkownika na konkretne pliki. `sync` jest tylko do odczytu, ale limit to 20
   eksportów na godzinę na kontekst, a każdy `sync` zużywa co najmniej jeden na rolę. Nie uruchamiaj go w pętli.
