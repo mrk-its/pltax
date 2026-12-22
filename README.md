@@ -74,6 +74,27 @@ pltax invoices remove LOCAL-...
 Okres odliczenia liczy się od daty otrzymania (`--received`, domyślnie data wystawienia). Gdy faktura wpisana
 ręcznie pojawi się później w KSeF, `ksef sync` ostrzeże i podpowie, którą usunąć.
 
+## JPK_V7M: generowanie
+
+```sh
+pltax jpk generate --period 2026-11 [--carry-in 0] [--correction --reason "..."] [--out plik.xml]
+```
+
+Plik `data/<env>/<nip>/outbox/JPK_V7M_<okres>.xml` (JPK_V7M(3) + VAT-7 (23)), walidowany lokalnie względem XSD
+i sprawdzany parserem (sumy kontrolne). Niczego nie wysyła.
+
+- sprzedaż: faktury z rolą sprzedawcy, okres wg daty sprzedaży (P_6, a gdy brak, P_1); kwoty wg stawek z XML FA,
+  dla faktur wpisanych ręcznie stawka z ilorazu VAT/netto (23/8/5%),
+- zakupy: decyzje VAT z danym okresem i odliczeniem > 0; faktury spoza KSeF z oznaczeniem BFK/DI/OFF,
+- deklaracja: pozycje zaokrąglone do pełnych złotych, tylko występujące; nadwyżka przechodzi na następny okres
+  (P_62), P_39 z `--carry-in` albo z P_62 zaimportowanego JPK za poprzedni miesiąc,
+- odmawia przy fakturach zakupowych bez decyzji (`--allow-undecided`) i przy przypadkach jeszcze nieobsługiwanych
+  (marża, OSS, odwrotne obciążenie, import usług, GTU, zwrot na rachunek).
+
+Dane podatnika do nagłówka: `data/<env>/<nip>/jpk-profile.toml` (wzór wypisze `jpk generate`, gdy pliku brak):
+`tax_office` (kod urzędu), `email`, opcjonalnie `phone`, oraz `first_name`, `last_name`, `birth_date` albo
+`full_name`.
+
 ## JPK_V7M: podgląd, import, porównanie
 
 Pliki JPK_V7M (wersje 2 i 3), np. złożone przez księgową. MF nie udostępnia ich do pobrania.
@@ -113,6 +134,7 @@ data/<env>/<nip>/
 - `pltax/ksef/session.py` — automatyczny wybór: zapisany token -> refresh -> logowanie
 - `pltax/vat/purchases.py` — reguły, decyzje, okresy odliczenia, przegląd okresu
 - `pltax/jpk/v7.py` — parser JPK_V7M (niezależny od przestrzeni nazw)
+- `pltax/jpk/generate.py` — generator JPK_V7M(3) z bazy (schematy XSD w `jpk/schemas/`)
 - `pltax/jpk/ledger.py` — import, obowiązujący plik okresu, porównanie z KSeF, przejmowanie decyzji
 - `pltax/store.py` — SQLite
 

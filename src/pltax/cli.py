@@ -27,6 +27,7 @@ from .ksef.session import Session, Workspace
 from .ksef.sync import DEFAULT_SUBJECT_TYPES, SUBJECT_TYPES, sync
 from .ksef.tokens import create_token, wait_active
 from .store import InvoiceStore
+from .jpk import generate as jpk_generate
 from .jpk import ledger, v7
 from .vat import purchases
 
@@ -184,6 +185,17 @@ def _parser() -> argparse.ArgumentParser:
 
     c = jpk.add_parser("list", help="zaimportowane pliki")
     c.set_defaults(func=cmd_jpk_list)
+
+    c = jpk.add_parser("generate", help="wygeneruj JPK_V7M(3) za okres (ewidencja + deklaracja) z lokalnej bazy")
+    c.add_argument("--period", required=True, help="YYYY-MM")
+    c.add_argument("--carry-in", type=int, help="nadwyżka z poprzedniego okresu, P_39 (domyślnie P_62 z "
+                                                 "zaimportowanego JPK za poprzedni miesiąc, inaczej 0)")
+    c.add_argument("--correction", action="store_true", help="korekta (CelZlozenia = 2)")
+    c.add_argument("--reason", help="przy korekcie: uzasadnienie (P_ORDZU)")
+    c.add_argument("--allow-undecided", action="store_true", help="generuj mimo faktur zakupowych bez decyzji")
+    c.add_argument("--out", type=Path, help="plik wyjściowy (domyślnie data/<env>/<nip>/outbox/JPK_V7M_<okres>.xml)")
+    c.add_argument("--force", action="store_true", help="nadpisz istniejący plik")
+    c.set_defaults(func=cmd_jpk_generate)
 
     c = jpk.add_parser("compare", help="porównaj zaimportowane JPK z fakturami z KSeF i decyzjami VAT")
     c.add_argument("--period", nargs="+", help="YYYY-MM (domyślnie wszystkie zaimportowane)")
@@ -606,6 +618,37 @@ def cmd_jpk_show(args) -> int:
     for p_ in problems:
         print(f"UWAGA: {p_}")
     return 2 if problems else 0
+
+
+def cmd_jpk_generate(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        try:
+            profile = jpk_generate.load_profile(ws.root / "jpk-profile.toml", _nip(args))
+            res = jpk_generate.build(store, profile, args.period, carry_in=args.carry_in, correction=args.correction,
+                                     reason=args.reason, allow_undecided=args.allow_undecided)
+        except jpk_generate.JpkError as e:
+            raise KsefError(str(e)) from None
+    finally:
+        store.close()
+    suffix = "_korekta" if args.correction else ""
+    out = args.out or ws.root / "outbox" / f"JPK_V7M_{args.period}{suffix}.xml"
+    if out.exists() and not args.force:
+        raise KsefError(f"{out} już istnieje (--force, żeby nadpisać)")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(res.xml)
+    d = res.declaration
+    print(f"JPK_V7M(3) za {args.period}{' (korekta)' if args.correction else ''}: {out}")
+    print(f"  sprzedaż: {len(res.sales)} wierszy, zakupy: {len(res.purchases)} wierszy "
+          f"(spoza KSeF: {sum(1 for r in res.sales + res.purchases if r.no_ksef_marker)})")
+    print(f"  P_38 należny {d['P_38']}, P_39 nadwyżka z poprzedniego okresu {d.get('P_39', 0)} ({res.carry_in_source})")
+    print(f"  P_48 naliczony {d['P_48']}")
+    if d.get("P_62"):
+        print(f"  P_53 nadwyżka {d['P_53']}, P_62 do przeniesienia {d['P_62']}")
+    print(f"  P_51 do wpłaty {d['P_51']}")
+    for w in res.warnings:
+        print(f"  uwaga: {w}")
+    print("  walidacja XSD i sum kontrolnych: OK. Plik nie został nigdzie wysłany.")
 
 
 def cmd_jpk_import(args) -> None:

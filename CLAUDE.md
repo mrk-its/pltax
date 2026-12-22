@@ -39,7 +39,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # Python ≥3.12 (l
 ```
 
 - Grupy CLI: `ksef` (login, sync, list, show, send, sample-invoice, token-create), `vat` (sellers, items, rule-add,
-  classify, set, clear, review), `invoices` (add, list, remove), `jpk` (show, import, list, compare). Pełny opis
+  classify, set, clear, review), `invoices` (add, list, remove), `jpk` (show, import, list, compare, generate). Pełny opis
   w `README.md`. Aktualizuj go przy nowych komendach.
 - `src/pltax/cli.py`: argparse, jedna funkcja `cmd_*` na komendę. Błędy dla użytkownika zgłaszaj przez `KsefError`
   (wypisze `błąd: ...` i zwróci kod 1). `vat review` i `jpk show` zwracają kod 2 przy brakach.
@@ -67,6 +67,7 @@ src/pltax/
   vat/purchases.py    reguły (TOML), decyzje, okres odliczenia, przegląd okresu
   jpk/v7.py           parser JPK_V7M(2/3), niezależny od przestrzeni nazw
   jpk/ledger.py       import, plik obowiązujący w okresie, porównanie z bazą, adopt
+  jpk/generate.py     generator JPK_V7M(3) + walidacja XSD (jpk/schemas/, z crd.gov.pl)
 ```
 
 Dane lokalne (w `.gitignore`) w katalogu `data/<env>/<nip>/` obejmują: `invoices.sqlite3`, `purchase-rules.toml`,
@@ -109,6 +110,8 @@ Dane lokalne (w `.gitignore`) w katalogu `data/<env>/<nip>/` obejmują: `invoice
   stąd parser ignoruje przestrzenie nazw. V7M(2): `http://crd.gov.pl/wzor/2021/12/27/11148/`.
 - Każdy wiersz ma NrKSeF albo BFK/OFF/DI. W zakupach są tylko kwoty odliczone (K_40–K_43), bez procentu, a
   faktury z odliczeniem 0% nie występują wcale.
+- Ostateczny schemat: `crd.gov.pl/wzor/2025/12/19/14090/schemat.xsd` (kopia w pakiecie). Deklaracja: każda
+  pozycja P_ zaokrąglona osobno do pełnych złotych, wpisuje się tylko występujące (pary podstawa/podatek razem).
 - Złożonych JPK nie da się pobrać z MF: jedynym źródłem jest plik od księgowej (Comarch Optima eksportuje XML).
 
 **Inne systemy** (rozpoznane, jeszcze niezaimplementowane):
