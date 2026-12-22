@@ -3,3 +3,4 @@ __pycache__/
 *.egg-info/
 # lokalne dane: faktury, certyfikaty, tokeny
 data/
+TODO.md
