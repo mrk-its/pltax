@@ -46,6 +46,10 @@ class Workspace:
         return self.root / "invoices.sqlite3"
 
     @property
+    def purchase_rules_file(self) -> Path:
+        return self.root / "purchase-rules.toml"
+
+    @property
     def xml_dir(self) -> Path:
         return self.root / "xml"
 

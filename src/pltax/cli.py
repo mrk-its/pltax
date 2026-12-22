@@ -24,6 +24,7 @@ from .ksef.session import Session, Workspace
 from .ksef.sync import DEFAULT_SUBJECT_TYPES, SUBJECT_TYPES, sync
 from .ksef.tokens import create_token, wait_active
 from .store import InvoiceStore
+from .vat import purchases
 
 ROLE_ALIASES = {"seller": "Subject1", "buyer": "Subject2", "third": "Subject3", "authorized": "SubjectAuthorized"}
 
@@ -93,6 +94,48 @@ def _parser() -> argparse.ArgumentParser:
     c = ksef.add_parser("show", help="XML faktury z lokalnej bazy")
     c.add_argument("ksef_number")
     c.set_defaults(func=cmd_show)
+
+    vat = sub.add_parser("vat", help="VAT: klasyfikacja zakupów").add_subparsers(required=True)
+
+    c = vat.add_parser("sellers", help="kontrahenci z faktur zakupowych i stan klasyfikacji")
+    c.set_defaults(func=cmd_vat_sellers)
+
+    c = vat.add_parser("items", help="pozycje faktur zakupowych (z XML), pogrupowane wg sprzedawcy")
+    c.add_argument("--seller-nip", nargs="+")
+    c.add_argument("--unclassified", action="store_true", help="tylko faktury bez decyzji")
+    c.add_argument("--per-invoice", action="store_true", help="każda faktura osobno zamiast sumowania pozycji")
+    c.set_defaults(func=cmd_vat_items)
+
+    c = vat.add_parser("rule-add", help="dopisz regułę do purchase-rules.toml")
+    c.add_argument("--seller-nip")
+    c.add_argument("--name-contains", help="fragment nazwy sprzedawcy (bez rozróżniania wielkości liter)")
+    c.add_argument("--deduct", type=int, choices=purchases.DEDUCT_CHOICES, required=True)
+    c.add_argument("--category")
+    c.add_argument("--fixed-asset", action="store_true", help="nabycie środka trwałego")
+    c.add_argument("--note")
+    c.add_argument("--name", help="nazwa reguły (domyślnie nazwa sprzedawcy)")
+    c.set_defaults(func=cmd_vat_rule_add)
+
+    c = vat.add_parser("classify", help="zastosuj reguły do faktur zakupowych")
+    c.add_argument("--reapply", action="store_true", help="przelicz też decyzje z reguł (ręcznych nie rusza)")
+    c.set_defaults(func=cmd_vat_classify)
+
+    c = vat.add_parser("set", help="ręczna decyzja dla faktur (reguły jej nie nadpiszą)")
+    c.add_argument("ksef_numbers", nargs="+")
+    c.add_argument("--deduct", type=int, choices=purchases.DEDUCT_CHOICES)
+    c.add_argument("--category")
+    c.add_argument("--fixed-asset", action=argparse.BooleanOptionalAction, default=None)
+    c.add_argument("--period", help="YYYY-MM, w którym odliczyć (do 3 miesięcy po najwcześniejszym)")
+    c.add_argument("--note")
+    c.set_defaults(func=cmd_vat_set)
+
+    c = vat.add_parser("clear", help="usuń decyzję (wróci do reguł przy następnym classify)")
+    c.add_argument("ksef_numbers", nargs="+")
+    c.set_defaults(func=cmd_vat_clear)
+
+    c = vat.add_parser("review", help="zakupy odliczane w okresie + sumy do JPK_V7")
+    c.add_argument("--period", required=True, help="YYYY-MM")
+    c.set_defaults(func=cmd_vat_review)
     return p
 
 
@@ -254,6 +297,157 @@ def cmd_show(args) -> None:
     if not row or not row["xml_path"]:
         raise KsefError(f"brak faktury {args.ksef_number} w lokalnej bazie")
     sys.stdout.write(Path(row["xml_path"]).read_text())
+
+
+# --- VAT -------------------------------------------------------------------
+
+def _open_store(args) -> tuple[Workspace, InvoiceStore]:
+    ws = Workspace.for_context(args.data_dir, args.env, _nip(args))
+    if not ws.db_file.exists():
+        raise KsefError(f"brak lokalnej bazy {ws.db_file}: najpierw `pltax ksef sync`")
+    return ws, InvoiceStore(ws.db_file, ws.xml_dir)
+
+
+def cmd_vat_sellers(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        rows = purchases.sellers(store)
+    finally:
+        store.close()
+    print(f"{'NIP':<12} {'faktur':>6} {'bez decyzji':>11} {'netto':>12} {'VAT':>10}  nazwa / decyzje")
+    for s in rows:
+        decisions = ", ".join(sorted(s["decisions"]))
+        print(f"{s['seller_nip']:<12} {s['count']:>6} {s['unclassified']:>11} {s['net']:>12.2f} {s['vat']:>10.2f}  "
+              f"{s['seller_name'] or ''}{'  [' + decisions + ']' if decisions else ''}")
+    print(f"reguły: {ws.purchase_rules_file}")
+
+
+def cmd_vat_items(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        rows = purchases.purchases(store)
+    finally:
+        store.close()
+    rows = [r for r in rows if (not args.seller_nip or r["seller_nip"] in args.seller_nip)
+            and (not args.unclassified or r["source"] is None)]
+    by_seller: dict[str, list] = {}
+    for r in rows:
+        by_seller.setdefault(r["seller_nip"], []).append(r)
+    for nip, invoices in by_seller.items():
+        first = invoices[0]
+        decision = (f"{first['deduct_pct']}% {first['category'] or ''}".strip()
+                    if first["source"] else "bez decyzji")
+        print(f"\n== {first['seller_name'] or nip} ({nip}), faktur: {len(invoices)}, [{decision}]")
+        grouped: dict[tuple, list] = {}
+        for inv in invoices:
+            lines = purchases.invoice_lines(Path(inv["xml_path"]).read_bytes()) if inv["xml_path"] else []
+            if args.per_invoice:
+                print(f"  {inv['issue_date']}  {inv['invoice_number']}  netto {inv['net_amount']:.2f}  "
+                      f"VAT {inv['vat_amount']:.2f}  {inv['ksef_number']}")
+                for ln in lines:
+                    print(f"      {_amount(ln)}  {ln.rate or '?':>5}  {ln.quantity or ''} {ln.unit or ''}  {ln.name}")
+                continue
+            for ln in lines:
+                g = grouped.setdefault((ln.name, ln.rate), [0, Decimal(0), Decimal(0)])
+                g[0] += 1
+                g[1] += ln.net or Decimal(0)
+                g[2] += ln.gross or Decimal(0)
+        for (name, rate), (n, net, gross) in sorted(grouped.items(), key=lambda kv: -(kv[1][1] or kv[1][2])):
+            amount = f"netto {net:>10.2f}" if net else f"brutto {gross:>9.2f}"
+            print(f"  {n:>3}x  {amount}  {rate or '?':>5}  {name}")
+
+
+def _amount(ln) -> str:
+    return f"netto {ln.net:>10.2f}" if ln.net is not None else f"brutto {ln.gross or 0:>9.2f}"
+
+
+def cmd_vat_rule_add(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        name = args.name
+        if not name and args.seller_nip:
+            row = store.db.execute("SELECT seller_name FROM invoices WHERE seller_nip = ? LIMIT 1",
+                                   (args.seller_nip,)).fetchone()
+            name = (row["seller_name"] if row else None) or args.seller_nip
+        rule = purchases.Rule(name=name or args.name_contains, deduct=args.deduct, seller_nip=args.seller_nip,
+                              seller_name_contains=args.name_contains, category=args.category,
+                              fixed_asset=args.fixed_asset, note=args.note)
+    except ValueError as e:
+        raise KsefError(str(e)) from e
+    finally:
+        store.close()
+    purchases.append_rule(ws.purchase_rules_file, rule)
+    print(f"dodano regułę {rule.name!r} ({rule.deduct}%) do {ws.purchase_rules_file}; uruchom `pltax vat classify`")
+
+
+def cmd_vat_classify(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        try:
+            rules = purchases.load_rules(ws.purchase_rules_file)
+        except (ValueError, TypeError) as e:
+            raise KsefError(f"{ws.purchase_rules_file}: {e}") from e
+        res = purchases.classify(store, rules, reapply=args.reapply)
+    finally:
+        store.close()
+    for name, n in sorted(res.classified.items()):
+        print(f"  {n:>4}  {name}")
+    print(f"sklasyfikowano: {sum(res.classified.values())}, ręcznych (bez zmian): {res.skipped_manual}, "
+          f"bez decyzji: {len(res.unclassified)}")
+    if res.unclassified:
+        print("bez decyzji (dodaj regułę `pltax vat rule-add` albo `pltax vat set`):")
+        for r in res.unclassified:
+            print(f"  {r['issue_date']}  {r['ksef_number']}  {r['seller_nip']}  {r['seller_name'] or ''}  "
+                  f"netto {r['net_amount']:.2f}, VAT {r['vat_amount']:.2f}")
+
+
+def cmd_vat_set(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        for k in args.ksef_numbers:
+            try:
+                purchases.set_manual(store, k, deduct_pct=args.deduct, category=args.category,
+                                     fixed_asset=args.fixed_asset, vat_period=args.period, note=args.note)
+            except (KeyError, ValueError) as e:
+                raise KsefError(str(e).strip("'\"")) from e
+            print(f"ustawiono {k}")
+    finally:
+        store.close()
+
+
+def cmd_vat_clear(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        for k in args.ksef_numbers:
+            purchases.clear(store, k)
+    finally:
+        store.close()
+    print(f"usunięto decyzje: {len(args.ksef_numbers)}")
+
+
+def cmd_vat_review(args) -> int:
+    ws, store = _open_store(args)
+    try:
+        decided, pending, t = purchases.period_review(store, args.period)
+        print(f"Zakupy odliczane w {args.period}:")
+        for r in decided:
+            net, vat = purchases.deductible(r)
+            flags = f"{r['deduct_pct']:>3}%" + (" ŚT" if r["fixed_asset"] else "   ")
+            print(f"  {r['issue_date']}  {r['invoice_number']:<24} {(r['seller_name'] or r['seller_nip'])[:32]:<32} "
+                  f"{flags}  netto {net:>10.2f}  VAT {vat:>9.2f}  {r['category'] or ''}"
+                  f"{'  (ręcznie)' if r['source'] == 'manual' else ''}")
+        print(f"\n  K_40/K_41 środki trwałe:   netto {t.fixed_assets_net:>12.2f}  VAT {t.fixed_assets_vat:>10.2f}")
+        print(f"  K_42/K_43 pozostałe:       netto {t.other_net:>12.2f}  VAT {t.other_vat:>10.2f}")
+        print(f"  VAT naliczony do odliczenia:                  {t.vat:>10.2f}")
+        if pending:
+            print(f"\nUWAGA: {len(pending)} faktur bez decyzji, które można odliczyć w {args.period} lub wcześniej:")
+            for r in pending:
+                print(f"  {r['issue_date']}  {r['ksef_number']}  {r['seller_name'] or r['seller_nip']}  "
+                      f"VAT {r['vat_amount']:.2f}")
+            return 2
+        return 0
+    finally:
+        store.close()
 
 
 # --- pomocnicze ------------------------------------------------------------

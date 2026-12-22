@@ -1,6 +1,6 @@
 # pltax
 
-Własne narzędzia do polskich systemów podatkowych. Na razie: KSeF API 2.0 (pobieranie i wysyłka faktur FA(3)).
+Własne narzędzia do polskich systemów podatkowych. Na razie: KSeF API 2.0 (pobieranie i wysyłka faktur FA(3)) i klasyfikacja zakupów pod VAT.
 
 Dokumentacja API: https://github.com/CIRFMF/ksef-docs
 
@@ -38,11 +38,30 @@ Zabezpieczenia na produkcji:
 
 Zakres dat w eksporcie to maks. 100 dni; `sync` sam dzieli dłuższe okresy na okna.
 
+## VAT: klasyfikacja zakupów
+
+Każda faktura zakupowa (rola nabywcy) dostaje decyzję: odliczenie 100/50/0%, kategorię, flagę środka trwałego
+i okres odliczenia. Domyślny okres to późniejszy z miesięcy sprzedaży (P_6, a gdy go brak, P_1) i otrzymania
+(nadanie numeru KSeF, czas polski); ręcznie można go przesunąć o maks. 3 okresy.
+
+```sh
+pltax vat sellers                     # kontrahenci, ile faktur bez decyzji
+pltax vat items --unclassified        # pozycje z XML, pogrupowane wg sprzedawcy
+pltax vat rule-add --seller-nip 1234567890 --deduct 50 --category paliwo
+pltax vat classify [--reapply]        # reguły -> decyzje (ręcznych nie rusza)
+pltax vat set <numer-ksef> --deduct 0 [--period YYYY-MM] [--fixed-asset]
+pltax vat review --period 2026-11     # sumy K_40-K_43; kod 2, gdy są faktury bez decyzji
+```
+
+Reguły: `data/<env>/<nip>/purchase-rules.toml`, pierwsza pasująca wygrywa. Kontrahent bez reguły
+oznacza decyzję dla każdej faktury osobno (`vat set`).
+
 ## Dane lokalne
 
 ```
 data/<env>/<nip>/
-  invoices.sqlite3     metadane faktur, role, punkty kontynuacji (HWM)
+  invoices.sqlite3     metadane faktur, role, punkty kontynuacji (HWM), decyzje VAT
+  purchase-rules.toml  reguły klasyfikacji zakupów
   xml/<numer>.xml      oryginalne XML faktur
   secrets/             certyfikat, klucz, token KSeF, tokeny JWT (0600)
 ```
@@ -58,6 +77,7 @@ data/<env>/<nip>/
 - `pltax/ksef/fa3.py` — generator i walidacja (XSD) prostych faktur FA(3)
 - `pltax/ksef/send.py` — sesja interaktywna: wysyłka, status, numer KSeF, UPO
 - `pltax/ksef/session.py` — automatyczny wybór: zapisany token -> refresh -> logowanie
+- `pltax/vat/purchases.py` — reguły, decyzje, okresy odliczenia, przegląd okresu
 - `pltax/store.py` — SQLite
 
 Limit API: 20 eksportów na godzinę na kontekst; `sync` zużywa co najmniej jeden na rolę.

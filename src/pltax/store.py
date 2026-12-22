@@ -42,6 +42,17 @@ CREATE TABLE IF NOT EXISTS sync_state (
     continue_from TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
+-- decyzja VAT dla faktury zakupowej (Subject2)
+CREATE TABLE IF NOT EXISTS purchase_classifications (
+    ksef_number  TEXT PRIMARY KEY REFERENCES invoices(ksef_number),
+    deduct_pct   INTEGER NOT NULL CHECK (deduct_pct IN (0, 50, 100)),
+    category     TEXT,
+    fixed_asset  INTEGER NOT NULL DEFAULT 0,
+    vat_period   TEXT NOT NULL,          -- YYYY-MM, w którym odliczamy
+    source       TEXT NOT NULL,          -- 'rule:<nazwa>' albo 'manual'
+    note         TEXT,
+    decided_at   TEXT NOT NULL
+);
 """
 
 
