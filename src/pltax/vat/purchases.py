@@ -100,7 +100,8 @@ def _toml_str(s: str) -> str:
 # --- okres odliczenia -----------------------------------------------------------
 
 def receipt_month(meta: dict) -> str:
-    """Miesiąc otrzymania = miesiąc nadania numeru KSeF w czasie polskim."""
+    """Miesiąc otrzymania = miesiąc nadania numeru KSeF w czasie polskim (przy fakturze spoza KSeF:
+    data otrzymania wpisana ręcznie)."""
     dt = datetime.fromisoformat(meta["acquisitionDate"])
     dt = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     return dt.astimezone(PL_TZ).strftime("%Y-%m")
@@ -115,7 +116,7 @@ def sale_date(xml: bytes | None, meta: dict) -> str:
             found = root.xpath(f"//*[local-name()='Fa']/*[local-name()='{tag}']/text()")
             if found:
                 return found[0]
-    return meta["issueDate"]
+    return meta.get("saleDate") or meta["issueDate"]
 
 
 def add_months(period: str, n: int) -> str:
@@ -195,19 +196,24 @@ def classify(store: InvoiceStore, rules: list[Rule], *, reapply: bool = False) -
 
 def set_manual(store: InvoiceStore, ksef_number: str, *, deduct_pct: int | None = None,
                category: str | None = None, fixed_asset: bool | None = None,
-               vat_period: str | None = None, note: str | None = None) -> None:
-    """Ręczna decyzja; pola pominięte biorą się z dotychczasowej decyzji (albo domyślne)."""
+               vat_period: str | None = None, note: str | None = None, check_period: bool = True) -> None:
+    """Ręczna decyzja; pola pominięte biorą się z dotychczasowej decyzji (albo domyślne).
+
+    check_period=False: zapis stanu faktycznego (np. z JPK złożonego przez księgową), nawet gdy okres
+    wypada poza oknem, które sami wyliczamy.
+    """
     row = next((r for r in purchases(store) if r["ksef_number"] == ksef_number), None)
     if row is None:
         raise KeyError(f"{ksef_number}: brak takiej faktury zakupowej w lokalnej bazie")
     if vat_period and not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", vat_period):
         raise ValueError(f"okres {vat_period!r}: oczekiwano YYYY-MM")
     earliest = _default_period_for(store, row)
-    if vat_period and vat_period < earliest:
-        raise ValueError(f"{ksef_number}: odliczenie najwcześniej w {earliest}, nie w {vat_period}")
-    if vat_period and vat_period > add_months(earliest, 3):
-        raise ValueError(f"{ksef_number}: bieżące odliczenie najpóźniej w {add_months(earliest, 3)}; "
-                         "później tylko korektą deklaracji za okres, w którym powstało prawo")
+    if check_period and vat_period:
+        if vat_period < earliest:
+            raise ValueError(f"{ksef_number}: odliczenie najwcześniej w {earliest}, nie w {vat_period}")
+        if vat_period > add_months(earliest, 3):
+            raise ValueError(f"{ksef_number}: bieżące odliczenie najpóźniej w {add_months(earliest, 3)}; "
+                             "później tylko korektą deklaracji za okres, w którym powstało prawo")
     if deduct_pct is None and row["deduct_pct"] is None:
         raise ValueError(f"{ksef_number}: faktura nie ma jeszcze decyzji, podaj --deduct")
     _save(
@@ -225,6 +231,10 @@ def set_manual(store: InvoiceStore, ksef_number: str, *, deduct_pct: int | None 
 def clear(store: InvoiceStore, ksef_number: str) -> None:
     store.db.execute("DELETE FROM purchase_classifications WHERE ksef_number = ?", (ksef_number,))
     store.db.commit()
+
+
+def earliest_period(store: InvoiceStore, row: sqlite3.Row) -> str:
+    return _default_period_for(store, row)
 
 
 def _default_period_for(store: InvoiceStore, row: sqlite3.Row) -> str:

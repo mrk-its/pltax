@@ -56,6 +56,40 @@ pltax vat review --period 2026-11     # sumy K_40-K_43; kod 2, gdy są faktury b
 Reguły: `data/<env>/<nip>/purchase-rules.toml`, pierwsza pasująca wygrywa. Kontrahent bez reguły
 oznacza decyzję dla każdej faktury osobno (`vat set`).
 
+## Faktury spoza KSeF
+
+Faktury, których nie ma w KSeF (np. sprzed obowiązku, od dostawców jeszcze niewysyłających do KSeF, zagraniczne),
+wpisuje się ręcznie. Dostają identyfikator `LOCAL-<nip>-<skrót>`, pole `origin = 'manual'` (pobrane z KSeF mają
+`origin = 'ksef'`) i oznaczenie JPK (`BFK` domyślnie, `DI`, `OFF`). Dalej działają jak pozostałe: reguły, `vat set`,
+`vat review`, porównanie z JPK (po NIP-ie i numerze faktury).
+
+```sh
+pltax invoices add --seller-nip 7740001454 --seller-name "ORLEN S.A." --number "F 1000/0001/26" \
+    --issue-date 2026-02-01 [--received 2026-02-01] [--sale-date ...] --net 100.00 --vat 23.00 \
+    [--attachment faktura.pdf] [--role seller --buyer-nip ...]
+pltax invoices list
+pltax invoices remove LOCAL-...
+```
+
+Okres odliczenia liczy się od daty otrzymania (`--received`, domyślnie data wystawienia). Gdy faktura wpisana
+ręcznie pojawi się później w KSeF, `ksef sync` ostrzeże i podpowie, którą usunąć.
+
+## JPK_V7M: podgląd, import, porównanie
+
+Pliki JPK_V7M (wersje 2 i 3), np. złożone przez księgową. MF nie udostępnia ich do pobrania.
+
+```sh
+pltax jpk show plik.xml [--rows]      # deklaracja + ewidencja, kontrola sum (bez importu)
+pltax jpk import pliki/*.xml          # do bazy + kopia w data/<env>/<nip>/jpk/; korekta zastępuje złożenie
+pltax jpk list
+pltax jpk compare [--period YYYY-MM]  # różnice z fakturami z KSeF i decyzjami VAT
+pltax jpk compare --adopt [--missing-as-zero]   # przejmij okresy / procent / ŚT z JPK jako decyzje ręczne
+```
+
+Dopasowanie po numerze KSeF, a bez niego po NIP-ie i numerze dokumentu. JPK nie zawiera procentu odliczenia:
+wynika on z ilorazu VAT w JPK i VAT faktury (100%, 50%, inaczej "odliczenie kwotowe", którego model jeszcze
+nie obsługuje). Faktura nieobecna we wszystkich JPK z okna odliczenia (okres + 3 miesiące) to u księgowej 0%.
+
 ## Dane lokalne
 
 ```
@@ -78,6 +112,8 @@ data/<env>/<nip>/
 - `pltax/ksef/send.py` — sesja interaktywna: wysyłka, status, numer KSeF, UPO
 - `pltax/ksef/session.py` — automatyczny wybór: zapisany token -> refresh -> logowanie
 - `pltax/vat/purchases.py` — reguły, decyzje, okresy odliczenia, przegląd okresu
+- `pltax/jpk/v7.py` — parser JPK_V7M (niezależny od przestrzeni nazw)
+- `pltax/jpk/ledger.py` — import, obowiązujący plik okresu, porównanie z KSeF, przejmowanie decyzji
 - `pltax/store.py` — SQLite
 
 Limit API: 20 eksportów na godzinę na kontekst; `sync` zużywa co najmniej jeden na rolę.

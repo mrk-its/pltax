@@ -9,6 +9,7 @@ Przykład (TEST):
 """
 
 import argparse
+import json
 import logging
 import os
 import sys
@@ -17,6 +18,8 @@ from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from lxml import etree
+
 from .ksef import ENVIRONMENTS, fa3, testcert
 from .ksef.http import KsefError, KsefHttp
 from .ksef.send import send_invoices
@@ -24,6 +27,7 @@ from .ksef.session import Session, Workspace
 from .ksef.sync import DEFAULT_SUBJECT_TYPES, SUBJECT_TYPES, sync
 from .ksef.tokens import create_token, wait_active
 from .store import InvoiceStore
+from .jpk import ledger, v7
 from .vat import purchases
 
 ROLE_ALIASES = {"seller": "Subject1", "buyer": "Subject2", "third": "Subject3", "authorized": "SubjectAuthorized"}
@@ -95,6 +99,36 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("ksef_number")
     c.set_defaults(func=cmd_show)
 
+    inv = sub.add_parser("invoices", help="faktury spoza KSeF (wpisywane ręcznie)").add_subparsers(required=True)
+
+    c = inv.add_parser("add", help="wpisz fakturę spoza KSeF (np. z PDF)")
+    c.add_argument("--role", choices=["buyer", "seller"], default="buyer",
+                   help="buyer = faktura zakupowa (domyślnie), seller = nasza sprzedaż")
+    c.add_argument("--number", required=True, help="numer faktury")
+    c.add_argument("--issue-date", required=True, help="data wystawienia YYYY-MM-DD")
+    c.add_argument("--sale-date", help="data sprzedaży/wykonania usługi (domyślnie data wystawienia)")
+    c.add_argument("--received", help="data otrzymania (domyślnie data wystawienia); wyznacza okres odliczenia")
+    c.add_argument("--seller-nip", help="przy --role buyer wymagany; przy seller domyślnie NIP kontekstu")
+    c.add_argument("--seller-name")
+    c.add_argument("--buyer-nip", help="przy --role seller; przy buyer domyślnie NIP kontekstu")
+    c.add_argument("--buyer-name")
+    c.add_argument("--net", type=Decimal, required=True)
+    c.add_argument("--vat", type=Decimal, required=True)
+    c.add_argument("--gross", type=Decimal, help="domyślnie netto + VAT")
+    c.add_argument("--currency", default="PLN")
+    c.add_argument("--marker", choices=["BFK", "DI", "OFF"], default="BFK",
+                   help="oznaczenie w JPK: BFK faktura spoza KSeF (domyślnie), DI inny dokument, OFF tryb offline")
+    c.add_argument("--attachment", type=Path, help="PDF faktury (kopia trafi do data/<env>/<nip>/documents/)")
+    c.add_argument("--note")
+    c.set_defaults(func=cmd_invoices_add)
+
+    c = inv.add_parser("remove", help="usuń fakturę wpisaną ręcznie (razem z decyzją VAT)")
+    c.add_argument("keys", nargs="+", help="identyfikatory LOCAL-...")
+    c.set_defaults(func=cmd_invoices_remove)
+
+    c = inv.add_parser("list", help="faktury wpisane ręcznie")
+    c.set_defaults(func=cmd_invoices_list)
+
     vat = sub.add_parser("vat", help="VAT: klasyfikacja zakupów").add_subparsers(required=True)
 
     c = vat.add_parser("sellers", help="kontrahenci z faktur zakupowych i stan klasyfikacji")
@@ -136,6 +170,27 @@ def _parser() -> argparse.ArgumentParser:
     c = vat.add_parser("review", help="zakupy odliczane w okresie + sumy do JPK_V7")
     c.add_argument("--period", required=True, help="YYYY-MM")
     c.set_defaults(func=cmd_vat_review)
+
+    jpk = sub.add_parser("jpk", help="pliki JPK_V7M: podgląd, import, porównanie z KSeF").add_subparsers(required=True)
+
+    c = jpk.add_parser("show", help="podgląd pliku JPK_V7M (bez importu)")
+    c.add_argument("file", type=Path)
+    c.add_argument("--rows", action="store_true", help="pokaż wiersze ewidencji")
+    c.set_defaults(func=cmd_jpk_show)
+
+    c = jpk.add_parser("import", help="zaimportuj pliki JPK_V7M (np. od księgowej)")
+    c.add_argument("files", nargs="+", type=Path)
+    c.set_defaults(func=cmd_jpk_import)
+
+    c = jpk.add_parser("list", help="zaimportowane pliki")
+    c.set_defaults(func=cmd_jpk_list)
+
+    c = jpk.add_parser("compare", help="porównaj zaimportowane JPK z fakturami z KSeF i decyzjami VAT")
+    c.add_argument("--period", nargs="+", help="YYYY-MM (domyślnie wszystkie zaimportowane)")
+    c.add_argument("--adopt", action="store_true", help="przejmij okresy i procent odliczenia z JPK jako decyzje ręczne")
+    c.add_argument("--missing-as-zero", action="store_true",
+                   help="z --adopt: faktury nieodliczone w żadnym JPK z zamkniętego okna -> 0%%")
+    c.set_defaults(func=cmd_jpk_compare)
     return p
 
 
@@ -193,6 +248,10 @@ def cmd_sync(args) -> None:
                 note = f" ({'; '.join(r.notes)})" if r.notes else ""
                 print(f"{r.subject_type:<12} eksportów: {r.exports}, faktur: {r.invoices}, nowych: {r.new}, "
                       f"następny start: {r.continue_from or '-'}{note}")
+            for manual, ksef in store.manual_duplicates():
+                print(f"UWAGA: {manual['invoice_number']} ({manual['seller_name'] or manual['seller_nip']}) "
+                      f"wpisana ręcznie jako {manual['ksef_number']} jest teraz w KSeF jako {ksef['ksef_number']}; "
+                      f"usuń ręczną: pltax invoices remove {manual['ksef_number']}", file=sys.stderr)
         finally:
             store.close()
 
@@ -281,9 +340,10 @@ def cmd_list(args) -> None:
             counterparty = r["buyer_name"] or r["buyer_id"]
         else:
             counterparty = r["seller_name"] or r["seller_nip"]
+        origin = "KSeF" if r["origin"] == "ksef" else r["no_ksef_marker"] or "ręczna"
         print(f"{r['issue_date']}  {r['ksef_number']:<36}  {r['invoice_number']:<20}  "
               f"{r['net_amount'] or 0:>12.2f} {r['vat_amount'] or 0:>10.2f} {r['currency']}  "
-              f"{r['roles']:<10}  {counterparty}")
+              f"{origin:<4}  {r['roles']:<10}  {counterparty}")
     print(f"razem: {len(rows)}")
 
 
@@ -299,11 +359,79 @@ def cmd_show(args) -> None:
     sys.stdout.write(Path(row["xml_path"]).read_text())
 
 
+# --- faktury spoza KSeF ----------------------------------------------------
+
+def cmd_invoices_add(args) -> None:
+    nip = _nip(args)
+    if args.role == "buyer":
+        if not args.seller_nip:
+            raise KsefError("podaj --seller-nip (faktura zakupowa)")
+        seller_nip, buyer_nip = args.seller_nip, args.buyer_nip or nip
+    else:
+        seller_nip, buyer_nip = args.seller_nip or nip, args.buyer_nip
+        if seller_nip != nip:
+            raise KsefError(f"przy --role seller sprzedawcą jest NIP kontekstu {nip}")
+    for d in (args.issue_date, args.sale_date, args.received):
+        if d:
+            date.fromisoformat(d)
+    gross = args.gross if args.gross is not None else args.net + args.vat
+    if abs(args.net + args.vat - gross) > Decimal("0.01"):
+        raise KsefError(f"netto {args.net} + VAT {args.vat} ≠ brutto {gross}")
+    if args.attachment and not args.attachment.is_file():
+        raise KsefError(f"brak pliku {args.attachment}")
+    ws, store = _open_store(args, create=True)
+    try:
+        try:
+            key = store.add_manual(
+                subject_type=ROLE_ALIASES[args.role], invoice_number=args.number, issue_date=args.issue_date,
+                received_date=args.received or args.issue_date, sale_date=args.sale_date,
+                seller_nip=seller_nip, seller_name=args.seller_name, buyer_nip=buyer_nip, buyer_name=args.buyer_name,
+                net=float(args.net), vat=float(args.vat), gross=float(gross), currency=args.currency,
+                marker=args.marker, attachment=args.attachment, note=args.note,
+            )
+        except ValueError as e:
+            raise KsefError(str(e)) from None
+    finally:
+        store.close()
+    print(f"dodano {key} ({args.marker}); przy zakupie: pltax vat classify albo pltax vat set {key} ...")
+
+
+def cmd_invoices_remove(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        for key in args.keys:
+            try:
+                store.remove_manual(key)
+            except ValueError as e:
+                raise KsefError(str(e)) from None
+            print(f"usunięto {key}")
+    finally:
+        store.close()
+
+
+def cmd_invoices_list(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        rows = store.db.execute(
+            "SELECT i.*, GROUP_CONCAT(r.subject_type) AS roles FROM invoices i JOIN invoice_roles r USING (ksef_number) "
+            "WHERE i.origin = 'manual' GROUP BY i.ksef_number ORDER BY i.issue_date"
+        ).fetchall()
+    finally:
+        store.close()
+    for r in rows:
+        received = r["invoicing_date"][:10]
+        party = r["seller_name"] or r["seller_nip"] if "Subject2" in r["roles"] else r["buyer_name"] or r["buyer_id"]
+        print(f"{r['issue_date']}  otrz. {received}  {r['ksef_number']:<28}  {r['invoice_number']:<18}  "
+              f"{r['net_amount']:>10.2f} {r['vat_amount']:>9.2f} {r['currency']}  {r['no_ksef_marker']}  "
+              f"{r['roles']:<9}  {party}{'  [PDF]' if r['attachment_path'] else ''}")
+    print(f"razem: {len(rows)}")
+
+
 # --- VAT -------------------------------------------------------------------
 
-def _open_store(args) -> tuple[Workspace, InvoiceStore]:
+def _open_store(args, *, create: bool = False) -> tuple[Workspace, InvoiceStore]:
     ws = Workspace.for_context(args.data_dir, args.env, _nip(args))
-    if not ws.db_file.exists():
+    if not create and not ws.db_file.exists():
         raise KsefError(f"brak lokalnej bazy {ws.db_file}: najpierw `pltax ksef sync`")
     return ws, InvoiceStore(ws.db_file, ws.xml_dir)
 
@@ -446,6 +574,108 @@ def cmd_vat_review(args) -> int:
                       f"VAT {r['vat_amount']:.2f}")
             return 2
         return 0
+    finally:
+        store.close()
+
+
+# --- JPK -------------------------------------------------------------------
+
+def cmd_jpk_show(args) -> int:
+    try:
+        j = v7.parse(args.file.read_bytes())
+    except (ValueError, etree.XMLSyntaxError) as e:
+        raise KsefError(f"{args.file}: {e}") from e
+    purpose = "korekta" if j.purpose == 2 else "złożenie"
+    print(f"{j.variant}, okres {j.period}, {purpose}, NIP {j.nip}, urząd {j.tax_office}, wytworzono {j.created_at}")
+    print("\nDeklaracja:")
+    for field_, label in v7.DECLARATION_LABELS.items():
+        if j.declaration.get(field_):
+            print(f"  {field_:<5} {label:<42} {j.declaration[field_]:>12}")
+    print(f"\nEwidencja: sprzedaż {len(j.sales)} wierszy (VAT {j.sales_vat()}), "
+          f"zakupy {len(j.purchases)} wierszy (VAT {j.purchases_vat()})")
+    if args.rows:
+        for title, rows in (("Sprzedaż", j.sales), ("Zakupy", j.purchases)):
+            print(f"\n{title}:")
+            for r in rows:
+                ident = r.ksef_number or r.no_ksef_marker or "-"
+                amounts = " ".join(f"{k}={v}" for k, v in r.amounts.items() if v)
+                extra = " ".join(r.markers + ([r.document_type] if r.document_type else []))
+                print(f"  {r.lp:>3} {r.issue_date or '':<10} {r.document_number[:22]:<22} "
+                      f"{(r.counterparty_name or r.counterparty_nip or '')[:30]:<30} {ident:<36} {amounts} {extra}")
+    problems = j.control_problems()
+    for p_ in problems:
+        print(f"UWAGA: {p_}")
+    return 2 if problems else 0
+
+
+def cmd_jpk_import(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        for f in args.files:
+            try:
+                jpk, new = ledger.import_file(store, f, ws.root / "jpk", expected_nip=_nip(args))
+            except (ValueError, etree.XMLSyntaxError) as e:
+                raise KsefError(f"{f}: {e}") from e
+            state = "zaimportowano" if new else "już był w bazie"
+            print(f"{f}: {jpk.variant} {jpk.period} ({'korekta' if jpk.purpose == 2 else 'złożenie'}), "
+                  f"sprzedaż {len(jpk.sales)}, zakupy {len(jpk.purchases)}: {state}")
+    finally:
+        store.close()
+
+
+def cmd_jpk_list(args) -> None:
+    ws, store = _open_store(args)
+    try:
+        effective = {f["id"] for f in ledger.effective_filings(store).values()}
+        for f in store.db.execute("SELECT * FROM jpk_filings ORDER BY period, created_at"):
+            decl = json.loads(f["declaration_json"])
+            mark = "*" if f["id"] in effective else " "
+            print(f"{mark} {f['period']}  {'korekta ' if f['purpose'] == 2 else 'złożenie'}  {f['created_at']:<25} "
+                  f"należny {decl.get('P_38', '-'):>8}  naliczony {decl.get('P_48', '-'):>8}  "
+                  f"do wpłaty {decl.get('P_51', '-'):>8}  {f['file_path']}")
+        print("* = obowiązujący plik okresu")
+    finally:
+        store.close()
+
+
+def cmd_jpk_compare(args) -> int:
+    ws, store = _open_store(args)
+    try:
+        rep = ledger.compare(store, args.period)
+        if not rep.periods:
+            raise KsefError("brak zaimportowanych JPK (pltax jpk import ...)")
+        print(f"Okresy: {', '.join(rep.periods)}")
+        diffs = [m for m in rep.matches if m.differences]
+        print(f"\nZakupy dopasowane: {len(rep.matches)}, z różnicami: {len(diffs)}")
+        for m in diffs:
+            inv = m.invoice
+            print(f"  {m.period}  {inv['invoice_number']:<22} {(inv['seller_name'] or inv['seller_nip'])[:30]:<30} "
+                  f"{'; '.join(m.differences)}")
+        if rep.jpk_only_purchases:
+            print(f"\nZakupy w JPK spoza KSeF ({len(rep.jpk_only_purchases)}):")
+            for period, jr in rep.jpk_only_purchases:
+                vat = jr["amounts"].get("K_41", 0) + jr["amounts"].get("K_43", 0)
+                tags = " ".join(filter(None, [jr["no_ksef_marker"], jr["document_type"], *jr["markers"]]))
+                print(f"  {period}  {jr['document_number'][:22]:<22} {(jr['counterparty_name'] or '')[:30]:<30} "
+                      f"VAT {vat}  {tags}")
+        if rep.never_deducted:
+            print(f"\nFaktury z KSeF nieodliczone w żadnym JPK ({len(rep.never_deducted)}):")
+            for inv, closed in rep.never_deducted:
+                decision = f"u nas {inv['deduct_pct']}% w {inv['vat_period']}" if inv["source"] else "u nas bez decyzji"
+                state = "okno zamknięte: u księgowej 0%" if closed else "może jeszcze trafić do kolejnego JPK"
+                print(f"  {inv['issue_date']}  {inv['invoice_number']:<22} {(inv['seller_name'] or '')[:30]:<30} "
+                      f"VAT {inv['vat_amount']:.2f}  {decision}; {state}")
+        for line in rep.sales_diffs + rep.declaration_notes:
+            print(f"UWAGA: {line}")
+        if args.adopt:
+            res = ledger.adopt(store, rep, missing_as_zero=args.missing_as_zero)
+            print(f"\nPrzejęto decyzji z JPK: {len(res.adopted)}")
+            for line in res.adopted:
+                print(f"  {line}")
+            for line in res.skipped:
+                print(f"  pominięto: {line}")
+        problems = diffs or rep.never_deducted or rep.sales_diffs or rep.declaration_notes
+        return 2 if problems and not args.adopt else 0
     finally:
         store.close()
 
