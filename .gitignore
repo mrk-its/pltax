@@ -4,3 +4,4 @@ __pycache__/
 # lokalne dane: faktury, certyfikaty, tokeny
 data/
 TODO.md
+HANDOFF.md
