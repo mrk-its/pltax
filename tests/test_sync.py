@@ -130,3 +130,40 @@ def test_sync_incremental_with_truncation_dedup_and_hwm(tmp_path):
     assert (tmp_path / "xml" / f"{rows[0]['ksef_number']}.xml").read_text() == "<Faktura>FV/1/2026</Faktura>"
     assert store.continue_from("Subject1") == "2026-12-03T00:00:00+00:00"
     assert store.continue_from("Subject2") is None
+
+
+def test_sync_splits_long_range_into_100_day_windows(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from pltax.ksef.sync import _window_end
+
+    now = datetime.now(timezone.utc)
+    hwm = (now - timedelta(minutes=5)).isoformat()
+    fake = FakeKsef()
+    bodies = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v2/invoices/exports":
+            bodies.append(json.loads(request.content)["filters"]["dateRange"])
+            return httpx.Response(201, json={"referenceNumber": f"R{len(bodies)}"})
+        if request.url.path.startswith("/v2/invoices/exports/"):
+            return httpx.Response(200, json={"status": {"code": 200, "description": "OK"}, "package": {
+                "invoiceCount": 0, "size": 0, "parts": [], "isTruncated": False,
+                "permanentStorageHwmDate": hwm, "compressionType": "Zip"}})
+        return fake.handler(request)
+
+    store = InvoiceStore(tmp_path / "db.sqlite3", tmp_path / "xml")
+    since = (now - timedelta(days=250)).isoformat()
+    with KsefHttp(ENV, transport=httpx.MockTransport(handler)) as http:
+        (res,) = sync(http, lambda: "ACCESS", store, since=since, subject_types=("Subject1",))
+
+    assert res.exports == 3
+    assert [b.get("to") is not None for b in bodies] == [True, True, False]
+    assert bodies[0]["from"] == since
+    # okna przylegają: from następnego = to poprzedniego
+    assert bodies[1]["from"] == bodies[0]["to"] and bodies[2]["from"] == bodies[1]["to"]
+    for b in bodies[:2]:
+        span = datetime.fromisoformat(b["to"]) - datetime.fromisoformat(b["from"])
+        assert span <= timedelta(days=100)
+    assert store.continue_from("Subject1") == hwm
+    assert _window_end(now.isoformat()) is None

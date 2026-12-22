@@ -16,6 +16,7 @@ import time
 import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
@@ -31,6 +32,9 @@ DEFAULT_SUBJECT_TYPES = ("Subject1", "Subject2")
 EXPORT_IN_PROGRESS = 100
 EXPORT_OK = 200
 EXPORT_FROM_AFTER_HWM = 420  # from > PermanentStorageHwmDate: nic nowego
+
+# limit API to 100 dni w UTC; zostawiamy zapas
+MAX_WINDOW = timedelta(days=99)
 
 
 @dataclass
@@ -58,7 +62,9 @@ def sync(
         res = SyncResult(subject_type)
         start = store.continue_from(subject_type) or since
         while True:
-            status, sym = _export(http, access_token, mf_key, subject_type, start)
+            # API przyjmuje zakres najwyżej 100 dni; starsze zaległości pobieramy oknami.
+            window_end = _window_end(start)
+            status, sym = _export(http, access_token, mf_key, subject_type, start, window_end)
             res.exports += 1
             code = status["status"]["code"]
             if code == EXPORT_FROM_AFTER_HWM:
@@ -73,18 +79,38 @@ def sync(
                 res.invoices += n
                 res.new += new
             truncated = bool(pkg.get("isTruncated"))
-            nxt = pkg.get("lastPermanentStorageDate") if truncated else pkg.get("permanentStorageHwmDate")
+            hwm = pkg.get("permanentStorageHwmDate")
+            if truncated:
+                nxt = pkg.get("lastPermanentStorageDate")
+            elif window_end:
+                # koniec okna, ale nie dalej niż HWM (to jest przycinane do HWM)
+                nxt = min(window_end, hwm, key=_parse_dt) if hwm else window_end
+            else:
+                nxt = hwm
             if nxt:
                 store.set_continue_from(subject_type, nxt)
                 res.continue_from = nxt
                 start = nxt
-            if not truncated:
+            if not truncated and not window_end:
                 break
         results.append(res)
     return results
 
 
-def _export(http, access_token, mf_key, subject_type: str, date_from: str) -> tuple[dict, SymmetricKey]:
+def _window_end(start: str, now: datetime | None = None) -> str | None:
+    """Koniec okna, gdy od `start` do teraz jest więcej niż MAX_WINDOW; inaczej None (do HWM)."""
+    now = now or datetime.now(timezone.utc)
+    end = _parse_dt(start) + MAX_WINDOW
+    return end.astimezone(timezone.utc).isoformat() if end < now else None
+
+
+def _parse_dt(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _export(http, access_token, mf_key, subject_type: str, date_from: str,
+            date_to: str | None = None) -> tuple[dict, SymmetricKey]:
     # Nowy klucz symetryczny na każdy eksport.
     sym = SymmetricKey.generate()
     body = {
@@ -98,8 +124,10 @@ def _export(http, access_token, mf_key, subject_type: str, date_from: str) -> tu
             },
         },
     }
+    if date_to:
+        body["filters"]["dateRange"]["to"] = date_to
     ref = http.post("/invoices/exports", json=body, bearer=access_token()).json()["referenceNumber"]
-    log.info("eksport %s od %s: %s", subject_type, date_from, ref)
+    log.info("eksport %s od %s do %s: %s", subject_type, date_from, date_to or "HWM", ref)
     return wait_export(http, access_token, ref), sym
 
 

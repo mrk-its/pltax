@@ -1,5 +1,6 @@
 """Cienka warstwa HTTP: bazowy URL, Bearer, ponawianie po 429, czytelne błędy."""
 
+import json
 import logging
 import time
 
@@ -75,8 +76,11 @@ def _error(resp: httpx.Response) -> KsefError:
         body = resp.text
     detail = body
     if isinstance(body, dict):
-        # Problem Details (RFC 7807) albo starszy format ExceptionResponse
-        detail = body.get("detail") or body.get("title") or body.get("exception") or body
+        # Problem Details (RFC 7807) albo starszy format ExceptionResponse; pokazujemy wszystko poza śmieciami
+        extra = {k: v for k, v in body.items() if k not in ("type", "title", "status", "instance", "traceId")}
+        detail = body.get("title") or ""
+        if extra:
+            detail += " " + json.dumps(extra, ensure_ascii=False)
     return KsefError(
         f"{resp.request.method} {resp.request.url.path} -> HTTP {resp.status_code}: {detail}",
         status=resp.status_code,

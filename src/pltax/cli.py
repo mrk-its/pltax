@@ -5,6 +5,7 @@ Przykład (TEST):
   pltax ksef login                # XAdES -> accessToken/refreshToken
   pltax ksef sync --since 2026-11-01
   pltax ksef list --month 2026-12
+  pltax ksef sample-invoice && pltax ksef send data/test/<nip>/outbox/*.xml
 """
 
 import argparse
@@ -12,11 +13,13 @@ import logging
 import os
 import sys
 from datetime import date, datetime, time
+from decimal import Decimal
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from .ksef import ENVIRONMENTS, testcert
+from .ksef import ENVIRONMENTS, fa3, testcert
 from .ksef.http import KsefError, KsefHttp
+from .ksef.send import send_invoices
 from .ksef.session import Session, Workspace
 from .ksef.sync import DEFAULT_SUBJECT_TYPES, SUBJECT_TYPES, sync
 from .ksef.tokens import create_token, wait_active
@@ -74,6 +77,18 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--month", help="YYYY-MM (wg daty wystawienia)")
     c.add_argument("--role", choices=list(ROLE_ALIASES))
     c.set_defaults(func=cmd_list)
+
+    c = ksef.add_parser("sample-invoice", help="wygeneruj przykładową fakturę FA(3) (sprzedawca = NIP kontekstu)")
+    c.add_argument("--buyer-nip", help="domyślnie losowy poprawny NIP")
+    c.add_argument("--number", help="numer faktury (domyślnie TEST/<data>/<czas>)")
+    c.add_argument("--out", type=Path, help="plik wyjściowy (domyślnie data/<env>/<nip>/outbox/)")
+    c.set_defaults(func=cmd_sample_invoice)
+
+    c = ksef.add_parser("send", help="wyślij faktury FA(3) w sesji interaktywnej")
+    c.add_argument("files", nargs="+", type=Path)
+    c.add_argument("--yes", action="store_true",
+                   help="potwierdzenie wysyłki na produkcję (faktury mają tam moc prawną)")
+    c.set_defaults(func=cmd_send)
 
     c = ksef.add_parser("show", help="XML faktury z lokalnej bazy")
     c.add_argument("ksef_number")
@@ -137,6 +152,78 @@ def cmd_sync(args) -> None:
                       f"następny start: {r.continue_from or '-'}{note}")
         finally:
             store.close()
+
+
+def cmd_sample_invoice(args) -> None:
+    if args.env == "prod":
+        raise KsefError("sample-invoice jest tylko dla TEST i DEMO: na produkcji faktura miałaby moc prawną")
+    nip = _nip(args)
+    now = datetime.now(ZoneInfo("Europe/Warsaw"))
+    number = args.number or f"TEST/{now:%Y%m%d}/{now:%H%M%S}"
+    inv = fa3.Invoice(
+        number=number,
+        issue_date=now.date(),
+        seller=fa3.Party(nip, "Sprzedawca Testowy", "ul. Testowa 1", "00-001 Warszawa"),
+        buyer=fa3.Party(args.buyer_nip or testcert.random_nip(), "Nabywca Testowy", "ul. Przykładowa 2",
+                        "30-001 Kraków"),
+        lines=[
+            fa3.Line("Usługi programistyczne", Decimal("10"), Decimal("150.00")),
+            fa3.Line("Książka", Decimal("1"), Decimal("49.90"), rate="5"),
+        ],
+        system_info=fa3.SAMPLE_SYSTEM_INFO,
+    )
+    xml = fa3.build(inv)
+    fa3.validate(xml)
+    out = args.out or Workspace.for_context(args.data_dir, args.env, nip).root / "outbox" / (
+        number.replace("/", "_") + ".xml")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(xml)
+    print(f"{out}  (nabywca {inv.buyer.nip}, brutto {inv.gross} PLN, zgodna z FA(3))")
+
+
+def cmd_send(args) -> int:
+    invoices = [(str(f), f.read_bytes()) for f in args.files]
+    if args.env == "prod":
+        _confirm_production_send(args, invoices)
+    with _session(args) as s:
+        try:
+            results = send_invoices(s.http, s.access_token, invoices)
+        except KsefError as e:
+            if e.status in (401, 403):
+                raise KsefError(f"{e}\nwysyłka wymaga uprawnienia InvoiceWrite: zaloguj się "
+                                "`pltax ksef login --method xades` albo użyj tokena z `token-create --write`") from e
+            raise
+    upo_dir = s.ws.root / "upo"
+    failed = 0
+    for r in results:
+        if r.ok:
+            line = f"OK    {r.file_label} -> {r.ksef_number}"
+            if r.upo:
+                upo_dir.mkdir(parents=True, exist_ok=True)
+                (upo_dir / f"{r.ksef_number}.xml").write_bytes(r.upo)
+                line += f"  (UPO: {upo_dir / (r.ksef_number + '.xml')})"
+        else:
+            failed += 1
+            line = f"BŁĄD  {r.file_label}: {r.status_code} {r.description} {'; '.join(r.details or [])}"
+        print(line)
+    return 1 if failed else 0
+
+
+def _confirm_production_send(args, invoices: list[tuple[str, bytes]]) -> None:
+    nip = _nip(args)
+    rows = []
+    for label, xml in invoices:
+        info = fa3.summary(xml)
+        if info["system_info"] == fa3.SAMPLE_SYSTEM_INFO:
+            raise KsefError(f"{label}: to faktura przykładowa z `sample-invoice`, nie wysyłam jej na produkcję")
+        if info["seller_nip"] != nip:
+            raise KsefError(f"{label}: sprzedawca {info['seller_nip']} różni się od NIP kontekstu {nip}")
+        rows.append(f"  {label}: {info['number']} z {info['issue_date']}, nabywca {info['buyer_nip']} "
+                    f"{info['buyer_name']}, brutto {info['gross']} {info['currency']}")
+    if not args.yes:
+        print("PRODUKCJA: te faktury zostaną wystawione z mocą prawną (cofnąć można tylko korektą):", file=sys.stderr)
+        print("\n".join(rows), file=sys.stderr)
+        raise KsefError("dodaj --yes, żeby wysłać")
 
 
 def cmd_list(args) -> None:

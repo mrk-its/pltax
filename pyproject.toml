@@ -24,7 +24,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-"pltax.ksef" = ["schemas/*.xsd"]
+"pltax.ksef" = ["schemas/*.xsd", "schemas/fa3/*.xsd"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
