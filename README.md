@@ -1,16 +1,38 @@
 # pltax
 
-Własne narzędzia do polskich systemów podatkowych. Na razie: KSeF API 2.0 (pobieranie i wysyłka faktur FA(3)) i klasyfikacja zakupów pod VAT.
+Własne narzędzia do polskich systemów podatkowych dla jednoosobowej działalności (VAT miesięczny, ryczałt):
 
-Dokumentacja API: https://github.com/CIRFMF/ksef-docs
+- KSeF API 2.0: pobieranie faktur i wysyłka faktur FA(3),
+- faktury spoza KSeF wpisywane ręcznie,
+- klasyfikacja zakupów pod VAT (procent i okres odliczenia),
+- JPK_V7M(3): generowanie z bazy, wysyłka przez bramkę MF z UPO, import i porównanie plików od księgowej.
+
+W planach: ryczałt i PIT-28, e-Deklaracje, ZUS (KEDU).
 
 ## Instalacja
 
+Python ≥ 3.12.
+
 ```sh
 python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/pytest -q                   # testy działają offline, API jest mockowane
+```
+
+## Typowy miesiąc
+
+```sh
+export PLTAX_ENV=prod PLTAX_NIP=<nip>
+pltax ksef sync                       # nowe faktury z KSeF (przyrostowo, od ostatniej synchronizacji)
+pltax invoices add ...                # faktury spoza KSeF, jeśli były
+pltax vat classify                    # reguły -> decyzje
+pltax vat review --period 2026-11     # co jeszcze bez decyzji, sumy do JPK
+pltax jpk generate --period 2026-11   # JPK_V7M(3) do data/prod/<nip>/outbox/
+pltax jpk send data/prod/<nip>/outbox/JPK_V7M_2026-11.xml --yes
 ```
 
 ## KSeF na środowisku TEST
+
+Dokumentacja API: https://github.com/CIRFMF/ksef-docs
 
 ```sh
 pltax ksef test-cert                  # losowy NIP + samopodpisany certyfikat (tylko TEST)
@@ -36,7 +58,8 @@ Zabezpieczenia na produkcji:
 - `send` pokazuje podsumowanie i wymaga `--yes`; faktur z `sample-invoice` oraz faktur z innym NIP-em sprzedawcy
   niż kontekst nie wyśle nawet z `--yes`.
 
-Zakres dat w eksporcie to maks. 100 dni; `sync` sam dzieli dłuższe okresy na okna.
+Zakres dat w eksporcie to maks. 100 dni; `sync` sam dzieli dłuższe okresy na okna. Limit API to 20 eksportów na
+godzinę na kontekst, a `sync` zużywa co najmniej jeden na rolę.
 
 ## VAT: klasyfikacja zakupów
 
@@ -81,7 +104,7 @@ pltax jpk generate --period 2026-11 [--carry-in 0] [--correction --reason "..."]
 ```
 
 Plik `data/<env>/<nip>/outbox/JPK_V7M_<okres>.xml` (JPK_V7M(3) + VAT-7 (23)), walidowany lokalnie względem XSD
-i sprawdzany parserem (sumy kontrolne). Niczego nie wysyła.
+i sprawdzany parserem (sumy kontrolne). Niczego nie wysyła (do tego służy `jpk send`).
 
 - sprzedaż: faktury z rolą sprzedawcy, okres wg daty sprzedaży (P_6, a gdy brak, P_1); kwoty wg stawek z XML FA,
   dla faktur wpisanych ręcznie stawka z ilorazu VAT/netto (23/8/5%),
@@ -143,9 +166,15 @@ nie obsługuje). Faktura nieobecna we wszystkich JPK z okna odliczenia (okres + 
 
 ```
 data/<env>/<nip>/
-  invoices.sqlite3     metadane faktur, role, punkty kontynuacji (HWM), decyzje VAT
+  invoices.sqlite3     faktury, role, punkty kontynuacji (HWM), decyzje VAT, zaimportowane JPK
   purchase-rules.toml  reguły klasyfikacji zakupów
-  xml/<numer>.xml      oryginalne XML faktur
+  jpk-profile.toml     dane podatnika do JPK (urząd, e-mail, dane osobowe, auth_income)
+  xml/<numer>.xml      oryginalne XML faktur z KSeF
+  documents/           załączniki faktur spoza KSeF (np. PDF)
+  outbox/              wygenerowane faktury i pliki JPK
+  upo/                 UPO faktur wysłanych do KSeF
+  jpk/                 archiwum zaimportowanych JPK
+  jpk/send/            wysyłki JPK: metadane, zaszyfrowane części, state.json, UPO.xml
   secrets/             certyfikat, klucz, token KSeF, tokeny JWT (0600)
 ```
 
@@ -153,6 +182,8 @@ data/<env>/<nip>/
 
 ## Struktura
 
+- `pltax/ksef/env.py` — środowiska KSeF test/demo/prod
+- `pltax/ksef/http.py` — klient HTTP: Bearer, ponawianie po 429, czytelne błędy
 - `pltax/ksef/auth.py` — challenge, XAdES / token KSeF, odpytywanie statusu, redeem, refresh
 - `pltax/ksef/xades.py` — `AuthTokenRequest` (schemat auth 2.1) i podpis XAdES-BES
 - `pltax/ksef/crypto.py` — klucze publiczne MF, RSA-OAEP, AES-256-CBC
@@ -160,11 +191,12 @@ data/<env>/<nip>/
 - `pltax/ksef/fa3.py` — generator i walidacja (XSD) prostych faktur FA(3)
 - `pltax/ksef/send.py` — sesja interaktywna: wysyłka, status, numer KSeF, UPO
 - `pltax/ksef/session.py` — automatyczny wybór: zapisany token -> refresh -> logowanie
+- `pltax/ksef/tokens.py` — tworzenie tokenów KSeF
+- `pltax/ksef/testcert.py` — losowy NIP i certyfikat samopodpisany (tylko TEST)
 - `pltax/vat/purchases.py` — reguły, decyzje, okresy odliczenia, przegląd okresu
 - `pltax/jpk/v7.py` — parser JPK_V7M (niezależny od przestrzeni nazw)
 - `pltax/jpk/generate.py` — generator JPK_V7M(3) z bazy (schematy XSD w `jpk/schemas/`)
 - `pltax/jpk/ledger.py` — import, obowiązujący plik okresu, porównanie z KSeF, przejmowanie decyzji
 - `pltax/jpk/upload.py` — bramka JPK: paczka (ZIP, AES, RSA), metadane InitUpload, AuthData, podpis, wysyłka, status
 - `pltax/store.py` — SQLite
-
-Limit API: 20 eksportów na godzinę na kontekst; `sync` zużywa co najmniej jeden na rolę.
+- `pltax/cli.py` — komendy
