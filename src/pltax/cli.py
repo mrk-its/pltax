@@ -28,7 +28,7 @@ from .ksef.sync import DEFAULT_SUBJECT_TYPES, SUBJECT_TYPES, sync
 from .ksef.tokens import create_token, wait_active
 from .store import InvoiceStore
 from .jpk import generate as jpk_generate
-from .jpk import ledger, v7
+from .jpk import ledger, upload, v7
 from .vat import purchases
 
 ROLE_ALIASES = {"seller": "Subject1", "buyer": "Subject2", "third": "Subject3", "authorized": "SubjectAuthorized"}
@@ -196,6 +196,34 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--out", type=Path, help="plik wyjściowy (domyślnie data/<env>/<nip>/outbox/JPK_V7M_<okres>.xml)")
     c.add_argument("--force", action="store_true", help="nadpisz istniejący plik")
     c.set_defaults(func=cmd_jpk_generate)
+
+    c = jpk.add_parser("send", help="wyślij JPK_V7M(3) przez bramkę MF (e-dokumenty.mf.gov.pl)")
+    c.add_argument("file", type=Path)
+    c.add_argument("--auth", choices=["data", "cert", "external"],
+                   help="uwierzytelnienie: data = dane autoryzujące z jpk-profile.toml (domyślnie na prod), "
+                        "cert = podpis XAdES certyfikatem z secrets/ (samopodpisany: tylko TEST, domyślnie), "
+                        "external = przygotuj metadane do podpisania profilem zaufanym (potem jpk send-signed)")
+    c.add_argument("--yes", action="store_true", help="potwierdzenie wysyłki na produkcję (deklaracja z mocą prawną)")
+    c.add_argument("--force", action="store_true", help="wyślij mimo wcześniejszej wysyłki tego pliku lub JPK za okres")
+    c.add_argument("--no-wait", action="store_true", help="nie czekaj na UPO (sprawdź później: jpk status)")
+    c.add_argument("--timeout", type=float, default=600, help="ile sekund czekać na UPO (domyślnie 600)")
+    c.add_argument("--verify-signature", action="store_true",
+                   help="TEST: włącz weryfikację podpisu kwalifikowanego (enableValidateQualifiedSignature)")
+    c.set_defaults(func=cmd_jpk_send)
+
+    c = jpk.add_parser("send-signed", help="wyślij paczkę z `jpk send --auth external` z podpisanymi metadanymi")
+    c.add_argument("dir", type=Path, help="katalog paczki (data/<env>/<nip>/jpk/send/...)")
+    c.add_argument("signed", type=Path, help="InitUpload.xml podpisany XAdES (np. profilem zaufanym na gov.pl)")
+    c.add_argument("--yes", action="store_true", help="potwierdzenie wysyłki na produkcję")
+    c.add_argument("--no-wait", action="store_true")
+    c.add_argument("--timeout", type=float, default=600)
+    c.set_defaults(func=cmd_jpk_send_signed)
+
+    c = jpk.add_parser("status", help="status wysyłek JPK i UPO (bez argumentów: wszystkie wysyłki)")
+    c.add_argument("targets", nargs="*", help="katalog paczki albo numer referencyjny")
+    c.add_argument("--wait", action="store_true", help="czekaj, aż przetwarzanie się skończy")
+    c.add_argument("--timeout", type=float, default=600)
+    c.set_defaults(func=cmd_jpk_status)
 
     c = jpk.add_parser("compare", help="porównaj zaimportowane JPK z fakturami z KSeF i decyzjami VAT")
     c.add_argument("--period", nargs="+", help="YYYY-MM (domyślnie wszystkie zaimportowane)")
@@ -721,6 +749,274 @@ def cmd_jpk_compare(args) -> int:
         return 2 if problems and not args.adopt else 0
     finally:
         store.close()
+
+
+# --- wysyłka JPK -----------------------------------------------------------
+
+JPK_SEND_DIR = Path("jpk") / "send"
+SEND_VARIANTS = ("JPK_V7M (3)",)
+
+
+def cmd_jpk_send(args) -> int:
+    gateway = _jpk_gateway(args)
+    nip = _nip(args)
+    ws = Workspace.for_context(args.data_dir, args.env, nip)
+    xml = args.file.read_bytes()
+    jpk = _check_jpk_for_send(args.file, xml, nip)
+    auth = args.auth or ("cert" if gateway.name == "test" else "data")
+    if auth == "cert" and gateway.name == "prod":
+        raise KsefError("na produkcji podpis wymaga certyfikatu kwalifikowanego (nieobsługiwany): "
+                        "użyj --auth data albo --auth external (profil zaufany)")
+    _check_not_sent(ws, jpk, force=args.force)
+    if gateway.name == "prod" and auth != "external":
+        _confirm_jpk_send(args, ws, jpk, auth)
+
+    auth_data = None
+    if auth == "data":
+        auth_data = _auth_data(ws, nip)
+    package = upload.prepare(xml, upload.safe_file_name(args.file.name), gateway.mf_certificate(), auth=auth_data)
+    workdir = _new_send_dir(ws, jpk)
+    package.save(workdir)
+    (workdir / ("source-" + package.file_name)).write_bytes(xml)
+    state = {"env": gateway.name, "nip": nip, "period": jpk.period, "purpose": jpk.purpose, "auth": auth,
+             "source": str(args.file), "sha256": package.sha256, "P_51": str(jpk.declaration.get("P_51", 0))}
+    _save_state(workdir, state)
+
+    if auth == "external":
+        print(f"Paczka przygotowana: {workdir}")
+        print(f"1. Podpisz {workdir / 'InitUpload.xml'} profilem zaufanym (format XAdES, podpis otaczany):")
+        print("   https://www.gov.pl/web/gov/podpisz-dokument-elektronicznie-wykorzystaj-podpis-zaufany")
+        print(f"2. pltax --env {gateway.name} jpk send-signed {workdir} <podpisany-plik.xml>"
+              + (" --yes" if gateway.name == "prod" else ""))
+        return 0
+    if auth == "cert":
+        key, cert = _signing_cert(ws, nip)
+        metadata = upload.sign_metadata(package.metadata, key, cert)
+        (workdir / "InitUpload.signed.xml").write_bytes(metadata)
+    else:
+        metadata = package.metadata
+    return _upload_and_wait(args, gateway, ws, workdir, package, metadata, state,
+                            verify_signature=getattr(args, "verify_signature", False))
+
+
+def cmd_jpk_send_signed(args) -> int:
+    gateway = _jpk_gateway(args)
+    nip = _nip(args)
+    ws = Workspace.for_context(args.data_dir, args.env, nip)
+    state = _load_state(args.dir)
+    if state.get("env") != gateway.name or state.get("nip") != nip:
+        raise KsefError(f"{args.dir}: paczka dla {state.get('env')}/{state.get('nip')}, a kontekst to {gateway.name}/{nip}")
+    if state.get("reference"):
+        raise KsefError(f"{args.dir}: paczka już wysłana ({state['reference']}); sprawdź: pltax jpk status {args.dir}")
+    package = upload.Package.load(args.dir)
+    signed = args.signed.read_bytes()
+    upload.check_signed_matches(signed, package)
+    source = args.dir / ("source-" + package.file_name)
+    jpk = v7.parse(source.read_bytes())
+    if gateway.name == "prod":
+        _confirm_jpk_send(args, ws, jpk, "external")
+    (args.dir / "InitUpload.signed.xml").write_bytes(signed)
+    return _upload_and_wait(args, gateway, ws, args.dir, package, signed, state)
+
+
+def cmd_jpk_status(args) -> int:
+    gateway = _jpk_gateway(args)
+    ws = Workspace.for_context(args.data_dir, args.env, _nip(args))
+    root = ws.root / JPK_SEND_DIR
+    if args.targets:
+        dirs = [_find_send_dir(root, t) for t in args.targets]
+    else:
+        dirs = sorted(d for d in root.glob("*") if (d / "state.json").exists()) if root.exists() else []
+        if not dirs:
+            print("brak wysyłek")
+            return 0
+    rc = 0
+    with upload.JpkGateway(gateway) as gw:
+        for d in dirs:
+            state = _load_state(d)
+            if state.get("reference") and upload.is_pending(int(state.get("status_code") or 100)):
+                st = (upload.wait_status(gw, state["reference"], timeout=args.timeout) if args.wait
+                      else gw.status(state["reference"]))
+                _record_status(ws, d, state, st)
+            code = state.get("status_code")
+            line = (f"{d.name}  {state.get('period')}  ref {state.get('reference') or '- (niewysłana)'}  "
+                    f"{code or ''} {state.get('status_description') or ''}")
+            if state.get("upo_file"):
+                line += f"  UPO: {state['upo_file']}"
+            print(line)
+            if code and int(code) >= 400:
+                rc = 1
+    return rc
+
+
+def _upload_and_wait(args, gateway, ws: Workspace, workdir: Path, package, metadata: bytes, state: dict,
+                     *, verify_signature: bool = False) -> int:
+    with upload.JpkGateway(gateway) as gw:
+        try:
+            ref = upload.upload(gw, package, metadata, verify_signature=verify_signature)
+        except KsefError as e:
+            state["error"] = str(e)
+            _save_state(workdir, state)
+            raise
+        state["reference"] = ref
+        state["sent_at"] = datetime.now(ZoneInfo("Europe/Warsaw")).isoformat(timespec="seconds")
+        _save_state(workdir, state)
+        print(f"wysłano do bramki JPK ({gateway.name}): numer referencyjny {ref}")
+        print(f"  paczka: {workdir}")
+        if args.no_wait:
+            print(f"  status: pltax --env {gateway.name} jpk status {ref}")
+            return 0
+        st = upload.wait_status(gw, ref, timeout=args.timeout)
+    _record_status(ws, workdir, state, st)
+    code = state["status_code"]
+    print(f"  status {code}: {state['status_description']}")
+    if code == upload.STATUS_OK:
+        print(f"  UPO: {state['upo_file']}")
+        if state.get("imported"):
+            print("  plik zaimportowany do bazy jako złożony JPK (jpk list)")
+        return 0
+    if upload.is_pending(code):
+        print(f"  przetwarzanie trwa; sprawdź później: pltax --env {gateway.name} jpk status {ref}")
+        return 0
+    return 1
+
+
+def _record_status(ws: Workspace, workdir: Path, state: dict, st: dict) -> None:
+    code = int(st.get("Code", 0))
+    desc = st.get("Description") or upload.STATUS_DESCRIPTIONS.get(code, "")
+    if st.get("Details"):
+        desc += f" ({st['Details']})"
+    state.update(status_code=code, status_description=desc, status_at=st.get("Timestamp"))
+    if code == upload.STATUS_OK and st.get("Upo"):
+        upo = workdir / "UPO.xml"
+        upo.write_text(st["Upo"], encoding="utf-8")
+        state["upo_file"] = str(upo)
+        if not state.get("imported"):
+            source = next(workdir.glob("source-*.xml"))
+            store = InvoiceStore(ws.db_file, ws.xml_dir)
+            try:
+                ledger.import_file(store, source, ws.root / "jpk", expected_nip=state.get("nip"))
+                state["imported"] = True
+            except (ValueError, etree.XMLSyntaxError) as e:
+                print(f"  uwaga: nie zaimportowano do bazy: {e}", file=sys.stderr)
+            finally:
+                store.close()
+    _save_state(workdir, state)
+
+
+def _jpk_gateway(args) -> "upload.Gateway":
+    if args.env not in upload.GATEWAYS:
+        raise KsefError(f"bramka JPK ma tylko środowiska test i prod (nie {args.env})")
+    return upload.GATEWAYS[args.env]
+
+
+def _check_jpk_for_send(path: Path, xml: bytes, nip: str) -> v7.JpkV7:
+    try:
+        jpk = v7.parse(xml)
+    except (ValueError, etree.XMLSyntaxError) as e:
+        raise KsefError(f"{path}: {e}") from e
+    if jpk.variant not in SEND_VARIANTS:
+        raise KsefError(f"{path}: {jpk.variant} nie jest obsługiwany (tylko {', '.join(SEND_VARIANTS)})")
+    if jpk.nip != nip:
+        raise KsefError(f"{path}: JPK dla NIP {jpk.nip}, a kontekst to {nip}")
+    try:
+        jpk_generate.validate(xml)
+    except etree.DocumentInvalid as e:
+        raise KsefError(f"{path}: niezgodny ze schematem JPK_V7M(3): {e}") from e
+    if problems := jpk.control_problems():
+        raise KsefError(f"{path}: niespójne sumy kontrolne: {'; '.join(problems)}")
+    return jpk
+
+
+def _check_not_sent(ws: Workspace, jpk: v7.JpkV7, *, force: bool) -> None:
+    if force:
+        return
+    root = ws.root / JPK_SEND_DIR
+    for f in root.glob("*/state.json") if root.exists() else []:
+        st = json.loads(f.read_text())
+        if st.get("sha256") == jpk.sha256 and st.get("reference") and int(st.get("status_code") or 100) < 400:
+            raise KsefError(f"ten plik został już wysłany ({st['reference']}, {f.parent}); --force, żeby powtórzyć")
+
+
+def _confirm_jpk_send(args, ws: Workspace, jpk: v7.JpkV7, auth: str) -> None:
+    store = InvoiceStore(ws.db_file, ws.xml_dir)
+    try:
+        existing = ledger.effective_filings(store).get(jpk.period)
+    finally:
+        store.close()
+    if existing and jpk.purpose != 2 and not getattr(args, "force", False):
+        raise KsefError(f"za {jpk.period} jest już złożony JPK ({existing['file_path']}); wygeneruj korektę "
+                        f"(jpk generate --correction) albo dodaj --force")
+    d = jpk.declaration
+    lines = [
+        f"  plik:         {getattr(args, 'file', None) or args.dir}",
+        f"  NIP:          {jpk.nip}, urząd {jpk.tax_office}",
+        f"  okres:        {jpk.period}, {'KOREKTA' if jpk.purpose == 2 else 'złożenie'}",
+        f"  należny:      {d.get('P_38', 0)} zł, naliczony: {d.get('P_48', 0)} zł",
+        f"  do wpłaty:    {d.get('P_51', 0)} zł" + (f", do przeniesienia: {d['P_62']} zł" if d.get("P_62") else ""),
+        f"  ewidencja:    sprzedaż {len(jpk.sales)}, zakupy {len(jpk.purchases)} wierszy",
+        f"  uwierzytelnienie: {auth}",
+    ]
+    if not args.yes:
+        print("PRODUKCJA: ta deklaracja zostanie złożona w urzędzie skarbowym (cofnąć można tylko korektą).",
+              file=sys.stderr)
+        print("Upewnij się, że księgowa nie składa JPK za ten okres.", file=sys.stderr)
+        print("\n".join(lines), file=sys.stderr)
+        raise KsefError("dodaj --yes, żeby wysłać")
+
+
+def _auth_data(ws: Workspace, nip: str) -> "upload.AuthData":
+    try:
+        profile = jpk_generate.load_profile(ws.root / "jpk-profile.toml", nip)
+    except jpk_generate.JpkError as e:
+        raise KsefError(str(e)) from None
+    if not profile.is_person:
+        raise KsefError("dane autoryzujące może użyć tylko osoba fizyczna")
+    year = str(upload.auth_income_year(datetime.now(ZoneInfo("Europe/Warsaw")).date()))
+    income = (profile.auth_income or {}).get(year)
+    if income is None:
+        raise KsefError(f"brak przychodu za {year} w jpk-profile.toml: dopisz auth_income = {{ {year} = \"...\" }} "
+                        f"(kwota przychodu z zeznania za {year}; 0, gdy nie było zeznania)")
+    return upload.AuthData(nip, profile.first_name, profile.last_name, profile.birth_date, income)
+
+
+def _signing_cert(ws: Workspace, nip: str):
+    if not (ws.cert_file.exists() and ws.key_file.exists()):
+        if ws.root.parent.name != "test":
+            raise KsefError(f"brak certyfikatu w {ws.secrets}")
+        key, cert = testcert.make_personal_certificate(nip)
+        testcert.save(key, cert, ws.key_file, ws.cert_file)
+        print(f"wygenerowano certyfikat samopodpisany: {ws.cert_file}")
+    return testcert.load(ws.key_file, ws.cert_file)
+
+
+def _new_send_dir(ws: Workspace, jpk: v7.JpkV7) -> Path:
+    now = datetime.now(ZoneInfo("Europe/Warsaw"))
+    suffix = "_korekta" if jpk.purpose == 2 else ""
+    d = ws.root / JPK_SEND_DIR / f"{now:%Y%m%d-%H%M%S}_{jpk.period}{suffix}"
+    d.mkdir(parents=True, exist_ok=False)
+    return d
+
+
+def _find_send_dir(root: Path, target: str) -> Path:
+    p = Path(target)
+    if (p / "state.json").exists():
+        return p
+    for f in root.glob("*/state.json") if root.exists() else []:
+        if json.loads(f.read_text()).get("reference") == target:
+            return f.parent
+    raise KsefError(f"nie znaleziono wysyłki {target} w {root}")
+
+
+def _save_state(d: Path, state: dict) -> None:
+    (d / "state.json").write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def _load_state(d: Path) -> dict:
+    f = d / "state.json"
+    if not f.exists():
+        raise KsefError(f"{d}: to nie jest katalog paczki JPK (brak state.json)")
+    return json.loads(f.read_text())
 
 
 # --- pomocnicze ------------------------------------------------------------

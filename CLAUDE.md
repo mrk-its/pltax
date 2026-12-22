@@ -26,6 +26,8 @@ KSeF. Plany: generator JPK_V7M, ryczałt i PIT-28, e-Deklaracje, ZUS (KEDU). Uż
 - **Produkcja KSeF:** `ksef send --env prod` wystawia fakturę z mocą prawną, cofnąć ją można tylko korektą. Nigdy nie
   wysyłaj na prod bez wyraźnej zgody użytkownika na konkretne pliki. `sync` jest tylko do odczytu, ale limit to 20
   eksportów na godzinę na kontekst, a każdy `sync` zużywa co najmniej jeden na rolę. Nie uruchamiaj go w pętli.
+- **Produkcja JPK:** `jpk send --env prod` składa deklarację VAT w urzędzie. Cofnąć ją można tylko korektą.
+  Nie wysyłaj bez wyraźnej zgody użytkownika na konkretny plik i nie równolegle z księgową.
 - **Sekrety** (`data/<env>/<nip>/secrets/`: token KSeF, JWT, klucz) mają prawa 0600. Nigdy nie wypisuj ich zawartości.
 - **Decyzje VAT** (procent odliczenia, okres) podejmuje użytkownik. Proponuj, ale nie zapisuj reguł ani decyzji bez
   potwierdzenia. Przed hurtowymi zmianami w bazie prod zrób kopię `invoices.sqlite3`.
@@ -39,7 +41,7 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # Python ≥3.12 (l
 ```
 
 - Grupy CLI: `ksef` (login, sync, list, show, send, sample-invoice, token-create), `vat` (sellers, items, rule-add,
-  classify, set, clear, review), `invoices` (add, list, remove), `jpk` (show, import, list, compare, generate). Pełny opis
+  classify, set, clear, review), `invoices` (add, list, remove), `jpk` (show, import, list, compare, generate, send, send-signed, status). Pełny opis
   w `README.md`. Aktualizuj go przy nowych komendach.
 - `src/pltax/cli.py`: argparse, jedna funkcja `cmd_*` na komendę. Błędy dla użytkownika zgłaszaj przez `KsefError`
   (wypisze `błąd: ...` i zwróci kod 1). `vat review` i `jpk show` zwracają kod 2 przy brakach.
@@ -68,6 +70,7 @@ src/pltax/
   jpk/v7.py           parser JPK_V7M(2/3), niezależny od przestrzeni nazw
   jpk/ledger.py       import, plik obowiązujący w okresie, porównanie z bazą, adopt
   jpk/generate.py     generator JPK_V7M(3) + walidacja XSD (jpk/schemas/, z crd.gov.pl)
+  jpk/upload.py       bramka JPK (e-dokumenty.mf.gov.pl): paczka, InitUpload, AuthData, XAdES, Put Blob, Status/UPO
 ```
 
 Dane lokalne (w `.gitignore`) w katalogu `data/<env>/<nip>/` obejmują: `invoices.sqlite3`, `purchase-rules.toml`,
@@ -114,10 +117,19 @@ Dane lokalne (w `.gitignore`) w katalogu `data/<env>/<nip>/` obejmują: `invoice
   pozycja P_ zaokrąglona osobno do pełnych złotych, wpisuje się tylko występujące (pary podstawa/podatek razem).
 - Złożonych JPK nie da się pobrać z MF: jedynym źródłem jest plik od księgowej (Comarch Optima eksportuje XML).
 
+**Bramka JPK** (specyfikacja 5.8.0, zaimplementowana w `jpk/upload.py`, sprawdzona na TEST 2026-12-22):
+- Klucz AES szyfruje się RSA **PKCS#1 v1.5**, nie OAEP jak w KSeF. Certyfikaty MF (TEST i PROD) są w pakiecie i
+  ważne do 2027-07; nowe publikuje podatki.gov.pl („JPK_VAT z deklaracją” → „Pliki do pobrania”).
+- Oficjalny `initupload.xsd` nie zna `AuthData`. Element idzie po `DocumentList`, zaszyfrowany tym samym kluczem i IV
+  co części; TEST to przyjmuje.
+- TEST przyjmuje XAdES z certyfikatem samopodpisanym (`TINPL-<nip>`) i zwraca UPO. AuthData weryfikuje
+  merytorycznie: fikcyjny NIP daje kod 419 „Dane niezgodne z prawdą”, a nie 417 czy 418 (format jest dobry).
+- Status: 1xx i 3xx oznaczają przetwarzanie, 200 to UPO w polu `Upo`, a 4xx to błąd. Duplikat pliku (ten sam
+  SHA-256) bramka odrzuca kodem 170 albo 407.
+
 **Inne systemy** (rozpoznane, jeszcze niezaimplementowane):
 - e-Deklaracje (PIT): SOAP, podpis danymi autoryzującymi (kwota przychodu sprzed 2 lat), środowisko testowe.
   Specyfikacja „Specyfikacja We-Wy e-Deklaracje” na podatki.gov.pl.
-- Bramka JPK: REST, ZIP + AES-256 + klucz RSA MF, InitUpload, potem status i UPO.
 - ZUS: format KEDU 5.x (XSD na BIP ZUS) da się importować w eZUS/e-Płatniku. Bezpośrednia wysyłka przez EWD (SOAP)
   wymaga dopuszczenia oprogramowania w ZUS, więc realna droga to generowanie KEDU i ręczny import.
 - Ryczałt: brak miesięcznej deklaracji, tylko wpłata do 20. dnia na mikrorachunek. PIT-28 składa się raz w roku.

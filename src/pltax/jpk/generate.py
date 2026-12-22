@@ -70,6 +70,8 @@ class Profile:
     birth_date: str | None = None
     full_name: str | None = None
     phone: str | None = None
+    # wysyłka z danymi autoryzującymi: przychód z zeznania rocznego wg roku podatkowego, np. {"2024": Decimal(...)}
+    auth_income: dict[str, Decimal] | None = None
 
     @property
     def is_person(self) -> bool:
@@ -87,16 +89,24 @@ last_name = "Kowalski"
 birth_date = "1980-01-31"
 # albo podmiot niebędący osobą fizyczną (zamiast trzech pól wyżej):
 # full_name = "Firma Sp. z o.o."
+# wysyłka JPK z danymi autoryzującymi (pltax jpk send): przychód z zeznania rocznego (np. PIT-28) za rok
+# o 2 lata wcześniejszy niż rok wysyłki; gdy zeznania nie było, wpisz 0
+# auth_income = { 2024 = "123456.78", 2025 = "130000.00" }
 """
 
 
 def load_profile(path: Path, nip: str) -> Profile:
     if not path.exists():
         raise JpkError(f"brak {path}; utwórz go według wzoru:\n\n{PROFILE_TEMPLATE}")
-    data = tomllib.loads(path.read_text())
+    data = tomllib.loads(path.read_text(), parse_float=Decimal)
     unknown = set(data) - (set(Profile.__dataclass_fields__) - {"nip"})
     if unknown:
         raise JpkError(f"{path}: nieznane pola {', '.join(sorted(unknown))}")
+    if "auth_income" in data:
+        try:
+            data["auth_income"] = {str(int(y)): Decimal(str(v)) for y, v in data["auth_income"].items()}
+        except (ArithmeticError, ValueError, AttributeError):
+            raise JpkError(f"{path}: auth_income ma postać {{ 2024 = \"123456.78\" }}") from None
     p = Profile(nip=nip, **data)
     if not (p.tax_office.isdigit() and len(p.tax_office) == 4) or p.tax_office == "0000":
         raise JpkError(f"{path}: tax_office musi być 4-cyfrowym kodem urzędu skarbowego")

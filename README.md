@@ -93,7 +93,35 @@ i sprawdzany parserem (sumy kontrolne). Niczego nie wysyła.
 
 Dane podatnika do nagłówka: `data/<env>/<nip>/jpk-profile.toml` (wzór wypisze `jpk generate`, gdy pliku brak):
 `tax_office` (kod urzędu), `email`, opcjonalnie `phone`, oraz `first_name`, `last_name`, `birth_date` albo
-`full_name`.
+`full_name`; do wysyłki z danymi autoryzującymi także `auth_income`.
+
+## JPK_V7M: wysyłka przez bramkę MF
+
+```sh
+pltax --env test jpk send plik.xml                    # TEST: podpis XAdES certyfikatem samopodpisanym
+pltax --env prod jpk send plik.xml [--yes]            # PROD: dane autoryzujące z jpk-profile.toml
+pltax --env prod jpk send plik.xml --auth external    # PROD: metadane do podpisania profilem zaufanym
+pltax --env prod jpk send-signed <katalog> podpisany.xml --yes
+pltax jpk status [katalog | numer referencyjny] [--wait]
+```
+
+Bramka `e-dokumenty.mf.gov.pl` (TEST: `test-e-dokumenty.mf.gov.pl`), wg „Specyfikacji interfejsów usług JPK” 5.8.0.
+Plik jest pakowany do ZIP i szyfrowany AES-256-CBC. Klucz szyfruje się RSA (PKCS#1 v1.5) certyfikatem MF, a
+certyfikaty TEST i PROD są w `jpk/certs/`. Do bramki trafiają metadane InitUpload, potem części (Put Blob do Azure),
+a na koniec FinishUpload. Komenda czeka na status 200 i UPO. Każda wysyłka ma katalog
+`data/<env>/<nip>/jpk/send/<czas>_<okres>/` z metadanymi, zaszyfrowanymi częściami, kopią pliku, `state.json` i
+`UPO.xml`. Po otrzymaniu UPO plik trafia do bazy jak przy `jpk import`.
+
+- Przed wysyłką plik jest sprawdzany: musi to być JPK_V7M(3) zgodny z XSD, ze spójnymi sumami kontrolnymi i NIP-em
+  z kontekstu. Ten sam plik nie zostanie wysłany drugi raz (`--force` omija tę blokadę).
+- Na produkcji komenda wypisuje podsumowanie (okres, cel złożenia, należny, naliczony, do wpłaty) i wymaga `--yes`.
+  Odmawia złożenia za okres, który ma już złożony JPK w bazie: wtedy trzeba wysłać korektę.
+- Dane autoryzujące (`--auth data`) to NIP, imię, nazwisko i data urodzenia z profilu oraz przychód z zeznania
+  rocznego sprzed 2 lat. Przychód podaje się w profilu jako `auth_income = { 2024 = "123456.78" }`, a rok wybiera
+  się według daty wysyłki. Gdy zeznania nie było, wpisuje się 0.
+- Profil zaufany (`--auth external`): plik `InitUpload.xml` z katalogu paczki trzeba podpisać na gov.pl („Podpisz
+  dokument elektronicznie”, podpis otaczany XAdES), a potem uruchomić `jpk send-signed`.
+- Podpis kwalifikowany nie jest obsługiwany.
 
 ## JPK_V7M: podgląd, import, porównanie
 
@@ -136,6 +164,7 @@ data/<env>/<nip>/
 - `pltax/jpk/v7.py` — parser JPK_V7M (niezależny od przestrzeni nazw)
 - `pltax/jpk/generate.py` — generator JPK_V7M(3) z bazy (schematy XSD w `jpk/schemas/`)
 - `pltax/jpk/ledger.py` — import, obowiązujący plik okresu, porównanie z KSeF, przejmowanie decyzji
+- `pltax/jpk/upload.py` — bramka JPK: paczka (ZIP, AES, RSA), metadane InitUpload, AuthData, podpis, wysyłka, status
 - `pltax/store.py` — SQLite
 
 Limit API: 20 eksportów na godzinę na kontekst; `sync` zużywa co najmniej jeden na rolę.

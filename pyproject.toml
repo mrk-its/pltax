@@ -25,7 +25,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "pltax.ksef" = ["schemas/*.xsd", "schemas/fa3/*.xsd"]
-"pltax.jpk" = ["schemas/*.xsd"]
+"pltax.jpk" = ["schemas/*.xsd", "certs/*.pem"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
