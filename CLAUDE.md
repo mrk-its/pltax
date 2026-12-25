@@ -67,6 +67,7 @@ src/pltax/
   ksef/send.py        sesja interaktywna, UPO
   ksef/testcert.py    losowy NIP i certyfikat samopodpisany (tylko TEST)
   ksef/tokens.py      tokeny KSeF (rev2)
+  ksef/view.py        czytelny widok faktury FA (ksef show)
   vat/purchases.py    reguły (TOML), decyzje, okres odliczenia, przegląd okresu
   jpk/v7.py           parser JPK_V7M(1/2/3), niezależny od przestrzeni nazw
   jpk/ledger.py       import, plik obowiązujący w okresie, porównanie z bazą, adopt

@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from lxml import etree
 
-from .ksef import ENVIRONMENTS, fa3, testcert
+from .ksef import ENVIRONMENTS, fa3, testcert, view
 from .ksef.http import KsefError, KsefHttp
 from .ksef.send import send_invoices
 from .ksef.session import Session, Workspace
@@ -96,8 +96,9 @@ def _parser() -> argparse.ArgumentParser:
                    help="potwierdzenie wysyłki na produkcję (faktury mają tam moc prawną)")
     c.set_defaults(func=cmd_send)
 
-    c = ksef.add_parser("show", help="XML faktury z lokalnej bazy")
-    c.add_argument("ksef_number")
+    c = ksef.add_parser("show", help="faktura z lokalnej bazy: pozycje, sumy, płatność, decyzja VAT")
+    c.add_argument("ksef_number", help="numer KSeF albo numer faktury")
+    c.add_argument("--xml", action="store_true", help="surowy XML zamiast widoku")
     c.set_defaults(func=cmd_show)
 
     inv = sub.add_parser("invoices", help="faktury spoza KSeF (wpisywane ręcznie)").add_subparsers(required=True)
@@ -392,11 +393,47 @@ def cmd_show(args) -> None:
     store = InvoiceStore(ws.db_file, ws.xml_dir)
     try:
         row = store.get(args.ksef_number)
+        if row is None:  # numer faktury zamiast numeru KSeF
+            found = store.db.execute("SELECT * FROM invoices WHERE invoice_number = ?", (args.ksef_number,)).fetchall()
+            if len(found) > 1:
+                raise KsefError(f"kilka faktur o numerze {args.ksef_number}: "
+                                f"{', '.join(r['ksef_number'] for r in found)}; podaj numer KSeF")
+            row = found[0] if found else None
+        if row is None:
+            raise KsefError(f"brak faktury {args.ksef_number} w lokalnej bazie")
+        decision = store.db.execute("SELECT * FROM purchase_classifications WHERE ksef_number = ?",
+                                    (row["ksef_number"],)).fetchone()
     finally:
         store.close()
-    if not row or not row["xml_path"]:
-        raise KsefError(f"brak faktury {args.ksef_number} w lokalnej bazie")
-    sys.stdout.write(Path(row["xml_path"]).read_text())
+    if args.xml:
+        if not row["xml_path"]:
+            raise KsefError(f"faktura {row['ksef_number']} nie ma XML (spoza KSeF)")
+        sys.stdout.write(Path(row["xml_path"]).read_text())
+        return
+    if row["xml_path"]:
+        try:
+            sys.stdout.write(view.render(Path(row["xml_path"]).read_bytes(), row["ksef_number"]))
+        except (ValueError, etree.XMLSyntaxError) as e:
+            raise KsefError(f"nie da się odczytać XML faktury: {e}; użyj --xml") from e
+    else:
+        print(f"Faktura {row['invoice_number']}  (spoza KSeF, {row['no_ksef_marker'] or '-'}, {row['currency'] or 'PLN'})")
+        print(f"  identyfikator: {row['ksef_number']}")
+        print(f"  wystawiona:  {row['issue_date']}, otrzymana {row['invoicing_date'][:10]}")
+        print("\nSprzedawca: " + ", ".join(filter(None, [row["seller_name"], f"NIP {row['seller_nip']}"])))
+        if row["buyer_id"] or row["buyer_name"]:
+            print("Nabywca: " + ", ".join(filter(None, [row["buyer_name"], row["buyer_id"] and f"NIP {row['buyer_id']}"])))
+        print(f"\n  netto {view.amount(row['net_amount'])}   VAT {view.amount(row['vat_amount'])}   "
+              f"brutto {view.amount(row['gross_amount'])}")
+        if row["attachment_path"]:
+            print(f"\nZałącznik: {row['attachment_path']}")
+    if decision is not None:
+        parts = [f"{decision['deduct_pct']}%", f"okres {decision['vat_period']}"]
+        if decision["fixed_asset"]:
+            parts.append("środek trwały")
+        if decision["category"]:
+            parts.append(decision["category"])
+        source = "ręcznie" if decision["source"] == "manual" else decision["source"].replace("rule:", "reguła ")
+        print(f"\nDecyzja VAT: {', '.join(parts)} ({source})" + (f"; {decision['note']}" if decision["note"] else ""))
 
 
 # --- faktury spoza KSeF ----------------------------------------------------

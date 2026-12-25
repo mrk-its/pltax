@@ -40,7 +40,7 @@ pltax ksef login                      # XAdES -> accessToken/refreshToken
 pltax ksef token-create               # opcjonalnie: token KSeF, logowanie bez certyfikatu
 pltax ksef sync --since 2026-11-01    # przyrostowo, osobno dla ról sprzedawca/nabywca
 pltax ksef list --month 2026-12 --role buyer
-pltax ksef show <numer-ksef>
+pltax ksef show <numer-ksef|numer>    # pozycje, sumy, płatność, decyzja VAT; --xml = surowy XML
 pltax ksef sample-invoice             # przykładowa FA(3) do data/test/<nip>/outbox/ (tylko TEST/DEMO)
 pltax ksef send plik.xml...           # sesja interaktywna -> numer KSeF + UPO w data/<env>/<nip>/upo/
 ```
@@ -200,6 +200,7 @@ data/<env>/<nip>/
 - `pltax/ksef/session.py` — automatyczny wybór: zapisany token -> refresh -> logowanie
 - `pltax/ksef/tokens.py` — tworzenie tokenów KSeF
 - `pltax/ksef/testcert.py` — losowy NIP i certyfikat samopodpisany (tylko TEST)
+- `pltax/ksef/view.py` — czytelny widok faktury FA(2)/FA(3) dla `ksef show`
 - `pltax/vat/purchases.py` — reguły, decyzje, okresy odliczenia, przegląd okresu
 - `pltax/jpk/v7.py` — parser JPK_V7M (niezależny od przestrzeni nazw)
 - `pltax/jpk/generate.py` — generator JPK_V7M(3) z bazy (schematy XSD w `jpk/schemas/`)
