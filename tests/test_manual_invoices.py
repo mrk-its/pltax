@@ -108,7 +108,7 @@ def test_jpk_matches_manual_invoice_by_document_number(store):
     purchases.set_manual(store, key, deduct_pct=50)
     jr = {"ksef_number": None, "counterparty_nip": ORLEN, "document_number": "F 1000/0001/26"}
     by_ksef = {key: store.get(key)}
-    by_doc = {(ORLEN, "F 1000/0001/26"): store.get(key)}
+    by_doc = {ledger.doc_key(ORLEN, "F1000/0001/26"): store.get(key)}
     assert ledger._match(jr, by_ksef, by_doc)["ksef_number"] == key
 
 

@@ -15,14 +15,22 @@ from signxml.xades import XAdESVerifier
 
 from pltax import cli
 from pltax.jpk import generate as g
+from pltax.jpk import ledger
 from pltax.jpk import upload as u
 from pltax.ksef.crypto import SymmetricKey
 from pltax.ksef.testcert import make_personal_certificate
+from pltax.store import InvoiceStore
 from test_jpk_generate import ME, NOW, PROFILE, store  # noqa: F401 - fixture
 
 NS = {"m": u.NS}
 REF = "d4fd41850323d2f6000000b013016327"
-UPO = '<?xml version="1.0" encoding="UTF-8"?><Potwierdzenie><NumerReferencyjny>%s</NumerReferencyjny></Potwierdzenie>'
+UPO = ('<?xml version="1.0" encoding="UTF-8"?><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Object>'
+       '<Potwierdzenie wersjaSchemy="7.0"><NazwaPodmiotuPrzyjmujacego>{receiver}</NazwaPodmiotuPrzyjmujacego>'
+       '<NumerReferencyjny>{ref}</NumerReferencyjny><SkrotDokumentu>AAAA[{sha}]</SkrotDokumentu>'
+       '<NazwaStrukturyLogicznej>Schemat_JPK_V7M(3)_v1-0E.xsd</NazwaStrukturyLogicznej>'
+       '<DataWplyniecia>2026-12-22T11:00:00.1+01:00</DataWplyniecia><CelZlozenia>1</CelZlozenia>'
+       '<RokCD>2026</RokCD><MiesiacCD>11</MiesiacCD><NIP1>{nip}</NIP1><Przyjeto>true</Przyjeto>'
+       '</Potwierdzenie></ds:Object></ds:Signature>')
 
 
 @pytest.fixture(scope="module")
@@ -156,6 +164,7 @@ class FakeGateway:
         self.env = env
         self.calls: list[httpx.Request] = []
         self.metadata: bytes | None = None
+        self.doc_sha: str | None = None
         self.blobs: dict[str, bytes] = {}
         self.statuses = list(statuses)
         self.init_error = init_error
@@ -169,6 +178,7 @@ class FakeGateway:
                 return httpx.Response(400, json=self.init_error)
             self.metadata = request.content
             meta = etree.fromstring(request.content)
+            self.doc_sha = meta.findtext("m:DocumentList/m:Document/m:HashValue", namespaces=NS)
             files = [(fs.findtext("m:FileName", namespaces=NS), fs.findtext("m:HashValue", namespaces=NS))
                      for fs in meta.iterfind(".//m:FileSignature", NS)]
             return httpx.Response(200, json={
@@ -191,7 +201,8 @@ class FakeGateway:
             code = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
             st = {"Code": code, "Description": f"opis {code}", "Details": "", "Timestamp": "2026-12-22T10:00:00+00:00"}
             if code == 200:
-                st["Upo"] = UPO % REF
+                st["Upo"] = UPO.format(receiver="TEST MF" if self.env == "test" else "Ministerstwo Finansów",
+                                       ref=REF, sha=self.doc_sha, nip=ME)
             return httpx.Response(200, json=st)
         return httpx.Response(404)
 
@@ -334,6 +345,34 @@ def test_cli_prod_requires_yes_and_auth_income(cli_env, capsys):
     f2.write_bytes(f.read_bytes() + b"\n")
     assert _run(tmp_path, "prod", "send", str(f2), "--yes") == 1
     assert "jest już złożony" in capsys.readouterr().err
+
+
+def test_cli_prod_unconfirmed_filing_warns_and_upo_confirms(cli_env, capsys):
+    tmp_path, f, install = cli_env
+    fake = install("prod")
+    ws = tmp_path / "data" / "prod" / ME
+    ws.mkdir(parents=True)
+    year = u.auth_income_year(cli.datetime.now(cli.ZoneInfo("Europe/Warsaw")).date())
+    (ws / "jpk-profile.toml").write_text(
+        'tax_office = "1435"\nemail = "jan@example.com"\nfirst_name = "Jan"\nlast_name = "Kowalski"\n'
+        f'birth_date = "1980-01-31"\nauth_income = {{ {year} = 98765.43 }}\n')
+    InvoiceStore(ws / "invoices.sqlite3", ws / "xml").close()
+    # plik księgowej za ten sam okres, bez UPO: nie blokuje, ale ostrzega
+    draft = tmp_path / "ksiegowa.xml"
+    draft.write_bytes(f.read_bytes() + b"\n")
+    assert _run(tmp_path, "prod", "import", str(draft)) == 0
+    assert _run(tmp_path, "prod", "send", str(f)) == 1
+    err = capsys.readouterr().err
+    assert "bez UPO" in err and "dodaj --yes" in err and not fake.calls
+
+    assert _run(tmp_path, "prod", "send", str(f), "--yes") == 0
+    store = InvoiceStore(ws / "invoices.sqlite3", ws / "xml")
+    try:
+        confirmed = ledger.confirmed_filing(store, "2026-11")
+        assert confirmed["upo_reference"] == REF and confirmed["sha256"] == hashlib.sha256(f.read_bytes()).hexdigest()
+    finally:
+        store.close()
+    assert list((ws / "jpk" / "upo").glob(f"UPO_2026-11_{REF}.xml"))
 
 
 def test_cli_external_signature_flow(cli_env, capsys, rsa_pair):

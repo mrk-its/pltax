@@ -173,3 +173,29 @@ def test_cli_show(tmp_path, capsys):
     assert cli.main(["jpk", "show", str(f), "--rows"]) == 0
     out = capsys.readouterr().out
     assert "do wpłaty" in out and "9013" in out and "INV-9" in out and "BFK" in out
+
+
+def test_match_ignores_spaces_in_document_number(store, tmp_path):
+    # księgowa wpisała numer bez spacji i jako BFK, w KSeF jest „F 1/26”
+    (tmp_path / "a.xml").write_bytes(_jpk(purchases_=_purchase(1, "7740001454", "f1/26", marker="BFK",
+                                                               k42="143.87", k43="11.51")))
+    ledger.import_file(store, tmp_path / "a.xml", tmp_path / "jpk")
+    rep = ledger.compare(store)
+    (m,) = [m for m in rep.matches if m.invoice["ksef_number"] == K_ORLEN]
+    assert m.differences == [] and rep.jpk_only_purchases == []
+    assert K_ORLEN not in [i["ksef_number"] for i, _ in rep.never_deducted]
+
+
+def test_sale_outside_ksef_matched_by_number(store, tmp_path):
+    store.db.execute("DELETE FROM invoices WHERE ksef_number = ?", (K_SALE,))
+    store.add_manual(subject_type="Subject1", invoice_number="1/11/2026", issue_date="2026-11-15",
+                     received_date="2026-11-15", seller_nip=ME, seller_name="Ja", buyer_nip="1182144017",
+                     buyer_name=None, net=44606.09, vat=10259.40, gross=54865.49, marker="DI")
+    sale = NOV_SALES.replace(f"<NrKSeF>{K_SALE}</NrKSeF>", "<DI>1</DI>").replace("1/11/2026", "1 / 11/2026")
+    (tmp_path / "a.xml").write_bytes(_jpk(sales=sale))
+    ledger.import_file(store, tmp_path / "a.xml", tmp_path / "jpk")
+    assert ledger.compare(store).sales_diffs == []
+    bad = sale.replace("<K_20>10259.40</K_20>", "<K_20>10000.00</K_20>")
+    (tmp_path / "b.xml").write_bytes(_jpk(sales=bad, created="2026-12-21T10:00:00Z"))
+    ledger.import_file(store, tmp_path / "b.xml", tmp_path / "jpk")
+    assert ledger.compare(store).sales_diffs == ["2026-11: sprzedaż 1 / 11/2026: VAT w JPK 10000.00, na fakturze 10259.40"]

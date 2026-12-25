@@ -28,7 +28,7 @@ from .ksef.sync import DEFAULT_SUBJECT_TYPES, SUBJECT_TYPES, sync
 from .ksef.tokens import create_token, wait_active
 from .store import InvoiceStore
 from .jpk import generate as jpk_generate
-from .jpk import ledger, upload, v7
+from .jpk import ledger, upload, upo, v7
 from .vat import purchases
 
 ROLE_ALIASES = {"seller": "Subject1", "buyer": "Subject2", "third": "Subject3", "authorized": "SubjectAuthorized"}
@@ -179,7 +179,7 @@ def _parser() -> argparse.ArgumentParser:
     c.add_argument("--rows", action="store_true", help="pokaż wiersze ewidencji")
     c.set_defaults(func=cmd_jpk_show)
 
-    c = jpk.add_parser("import", help="zaimportuj pliki JPK_V7M (np. od księgowej)")
+    c = jpk.add_parser("import", help="zaimportuj pliki JPK_V7M i ich UPO (np. od księgowej)")
     c.add_argument("files", nargs="+", type=Path)
     c.set_defaults(func=cmd_jpk_import)
 
@@ -679,32 +679,71 @@ def cmd_jpk_generate(args) -> None:
     print("  walidacja XSD i sum kontrolnych: OK. Plik nie został nigdzie wysłany.")
 
 
-def cmd_jpk_import(args) -> None:
+def cmd_jpk_import(args) -> int:
     ws, store = _open_store(args)
+    failed = 0
+    # najpierw pliki JPK, potem UPO: wtedy przy UPO od razu widać, który plik potwierdza
+    files = sorted(args.files, key=lambda f: _is_upo_file(f))
     try:
-        for f in args.files:
+        for f in files:
             try:
+                if _is_upo_file(f):
+                    _import_upo(store, ws, f, _nip(args), allow_test=args.env == "test")
+                    continue
                 jpk, new = ledger.import_file(store, f, ws.root / "jpk", expected_nip=_nip(args))
-            except (ValueError, etree.XMLSyntaxError) as e:
-                raise KsefError(f"{f}: {e}") from e
+            except (OSError, ValueError, etree.XMLSyntaxError) as e:
+                print(f"błąd: {f}: {e}", file=sys.stderr)
+                failed += 1
+                continue
             state = "zaimportowano" if new else "już był w bazie"
             print(f"{f}: {jpk.variant} {jpk.period} ({'korekta' if jpk.purpose == 2 else 'złożenie'}), "
                   f"sprzedaż {len(jpk.sales)}, zakupy {len(jpk.purchases)}: {state}")
     finally:
         store.close()
+    if failed:
+        print(f"{failed} plik(ów) nie zaimportowano", file=sys.stderr)
+    return 1 if failed else 0
+
+
+def _is_upo_file(path: Path) -> bool:
+    try:
+        return upo.is_upo(path.read_bytes())
+    except OSError:
+        return False
+
+
+def _import_upo(store: InvoiceStore, ws: Workspace, path: Path, nip: str, *, allow_test: bool) -> None:
+    u, filing, new = ledger.import_upo(store, path, ws.root / "jpk" / "upo", expected_nip=nip, allow_test=allow_test)
+    state = "zaimportowano" if new else "już było w bazie"
+    what = f"UPO {u.reference} z {u.received_at[:16].replace('T', ' ')}"
+    if not u.accepted:
+        print(f"{path}: {what}: dokument NIEprzyjęty; {state}")
+    elif filing is not None:
+        kind = "korekta" if filing["purpose"] == 2 else "złożenie"
+        print(f"{path}: {what} potwierdza {filing['period']} ({kind}, {filing['created_at']}); {state}")
+    else:
+        print(f"{path}: {what}{f' ({u.period})' if u.period else ''}: brak potwierdzanego pliku w bazie "
+              f"(zaimportuj go, połączy się sam); {state}")
 
 
 def cmd_jpk_list(args) -> None:
     ws, store = _open_store(args)
     try:
         effective = {f["id"] for f in ledger.effective_filings(store).values()}
-        for f in store.db.execute("SELECT * FROM jpk_filings ORDER BY period, created_at"):
+        for f in ledger.filings(store):
             decl = json.loads(f["declaration_json"])
             mark = "*" if f["id"] in effective else " "
+            sent = f"UPO {f['upo_received_at'][:10]}" if f["upo_reference"] else "bez UPO"
             print(f"{mark} {f['period']}  {'korekta ' if f['purpose'] == 2 else 'złożenie'}  {f['created_at']:<25} "
-                  f"należny {decl.get('P_38', '-'):>8}  naliczony {decl.get('P_48', '-'):>8}  "
+                  f"{sent:<14} należny {decl.get('P_38', '-'):>8}  naliczony {decl.get('P_48', '-'):>8}  "
                   f"do wpłaty {decl.get('P_51', '-'):>8}  {f['file_path']}")
-        print("* = obowiązujący plik okresu")
+        orphans = store.db.execute(
+            "SELECT * FROM jpk_upos u WHERE NOT EXISTS (SELECT 1 FROM jpk_filings f WHERE f.sha256 = u.document_sha256) "
+            "ORDER BY received_at").fetchall()
+        for u in orphans:
+            print(f"  UPO {u['reference']} z {u['received_at'][:10]} ({u['period'] or 'okres nieznany'}): "
+                  f"brak potwierdzanego pliku w bazie")
+        print("* = obowiązujący plik okresu (ostatni z UPO, a bez UPO w okresie ostatni w ogóle)")
     finally:
         store.close()
 
@@ -888,15 +927,18 @@ def _record_status(ws: Workspace, workdir: Path, state: dict, st: dict) -> None:
         desc += f" ({st['Details']})"
     state.update(status_code=code, status_description=desc, status_at=st.get("Timestamp"))
     if code == upload.STATUS_OK and st.get("Upo"):
-        upo = workdir / "UPO.xml"
-        upo.write_text(st["Upo"], encoding="utf-8")
-        state["upo_file"] = str(upo)
-        if not state.get("imported"):
+        upo_file = workdir / "UPO.xml"
+        upo_file.write_text(st["Upo"], encoding="utf-8")
+        state["upo_file"] = str(upo_file)
+        if not state.get("imported") or not state.get("upo_imported"):
             source = next(workdir.glob("source-*.xml"))
             store = InvoiceStore(ws.db_file, ws.xml_dir)
             try:
                 ledger.import_file(store, source, ws.root / "jpk", expected_nip=state.get("nip"))
                 state["imported"] = True
+                ledger.import_upo(store, upo_file, ws.root / "jpk" / "upo", expected_nip=state.get("nip"),
+                                  allow_test=state.get("env") == "test")
+                state["upo_imported"] = True
             except (ValueError, etree.XMLSyntaxError) as e:
                 print(f"  uwaga: nie zaimportowano do bazy: {e}", file=sys.stderr)
             finally:
@@ -944,9 +986,11 @@ def _confirm_jpk_send(args, ws: Workspace, jpk: v7.JpkV7, auth: str) -> None:
         existing = ledger.effective_filings(store).get(jpk.period)
     finally:
         store.close()
-    if existing and jpk.purpose != 2 and not getattr(args, "force", False):
-        raise KsefError(f"za {jpk.period} jest już złożony JPK ({existing['file_path']}); wygeneruj korektę "
-                        f"(jpk generate --correction) albo dodaj --force")
+    if existing and existing["upo_reference"] and jpk.purpose != 2 and not getattr(args, "force", False):
+        raise KsefError(f"za {jpk.period} jest już złożony JPK (UPO {existing['upo_reference']} z "
+                        f"{existing['upo_received_at'][:10]}); wygeneruj korektę (jpk generate --correction) "
+                        f"albo dodaj --force")
+    unconfirmed = existing is not None and not existing["upo_reference"] and existing["sha256"] != jpk.sha256
     d = jpk.declaration
     lines = [
         f"  plik:         {getattr(args, 'file', None) or args.dir}",
@@ -961,6 +1005,9 @@ def _confirm_jpk_send(args, ws: Workspace, jpk: v7.JpkV7, auth: str) -> None:
         print("PRODUKCJA: ta deklaracja zostanie złożona w urzędzie skarbowym (cofnąć można tylko korektą).",
               file=sys.stderr)
         print("Upewnij się, że księgowa nie składa JPK za ten okres.", file=sys.stderr)
+        if unconfirmed:
+            print(f"UWAGA: w bazie jest JPK za {jpk.period} bez UPO ({existing['file_path']}). Jeśli został "
+                  f"wysłany, ta wysyłka zdubluje złożenie: zaimportuj jego UPO i wyślij korektę.", file=sys.stderr)
         print("\n".join(lines), file=sys.stderr)
         raise KsefError("dodaj --yes, żeby wysłać")
 

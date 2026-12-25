@@ -80,6 +80,21 @@ CREATE TABLE IF NOT EXISTS jpk_filings (
     declaration_json TEXT NOT NULL,
     imported_at      TEXT NOT NULL
 );
+-- UPO z bramki JPK; łączą się z plikami po SHA-256 (plik może dojść przed UPO albo po nim)
+CREATE TABLE IF NOT EXISTS jpk_upos (
+    reference        TEXT PRIMARY KEY,      -- NumerReferencyjny
+    document_sha256  TEXT,                  -- hex, z SkrotDokumentu
+    received_at      TEXT NOT NULL,         -- DataWplyniecia
+    receiver         TEXT NOT NULL,
+    structure        TEXT NOT NULL,
+    period           TEXT,                  -- YYYY-MM (starsze UPO go nie mają)
+    purpose          INTEGER,
+    nip              TEXT,
+    accepted         INTEGER NOT NULL,
+    file_path        TEXT NOT NULL,
+    imported_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jpk_upos_sha256 ON jpk_upos(document_sha256);
 CREATE TABLE IF NOT EXISTS jpk_rows (
     filing_id         INTEGER NOT NULL REFERENCES jpk_filings(id) ON DELETE CASCADE,
     kind              TEXT NOT NULL CHECK (kind IN ('sale', 'purchase')),

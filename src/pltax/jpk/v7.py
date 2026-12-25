@@ -1,4 +1,4 @@
-"""Odczyt plików JPK_V7M / JPK_V7K (wersje 2 i 3).
+"""Odczyt plików JPK_V7M / JPK_V7K (wersje 1–3; JPK_V7M(1) z 2020–2021 ma ten sam układ).
 
 Parser nie zależy od przestrzeni nazw (local-name), bo każda wersja schematu ma inną.
 Struktura (JPK_V7M(3), od okresu 02.2026):

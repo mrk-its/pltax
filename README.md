@@ -133,12 +133,13 @@ Plik jest pakowany do ZIP i szyfrowany AES-256-CBC. Klucz szyfruje się RSA (PKC
 certyfikaty TEST i PROD są w `jpk/certs/`. Do bramki trafiają metadane InitUpload, potem części (Put Blob do Azure),
 a na koniec FinishUpload. Komenda czeka na status 200 i UPO. Każda wysyłka ma katalog
 `data/<env>/<nip>/jpk/send/<czas>_<okres>/` z metadanymi, zaszyfrowanymi częściami, kopią pliku, `state.json` i
-`UPO.xml`. Po otrzymaniu UPO plik trafia do bazy jak przy `jpk import`.
+`UPO.xml`. Po otrzymaniu UPO plik i jego UPO trafiają do bazy jak przy `jpk import`.
 
 - Przed wysyłką plik jest sprawdzany: musi to być JPK_V7M(3) zgodny z XSD, ze spójnymi sumami kontrolnymi i NIP-em
   z kontekstu. Ten sam plik nie zostanie wysłany drugi raz (`--force` omija tę blokadę).
 - Na produkcji komenda wypisuje podsumowanie (okres, cel złożenia, należny, naliczony, do wpłaty) i wymaga `--yes`.
-  Odmawia złożenia za okres, który ma już złożony JPK w bazie: wtedy trzeba wysłać korektę.
+  Odmawia złożenia za okres, który ma już w bazie JPK z UPO: wtedy trzeba wysłać korektę. Jeśli okres ma tylko
+  plik bez UPO (np. wersję od księgowej), wysyłka przechodzi, ale z ostrzeżeniem.
 - Dane autoryzujące (`--auth data`) to NIP, imię, nazwisko i data urodzenia z profilu oraz przychód z zeznania
   rocznego sprzed 2 lat. Przychód podaje się w profilu jako `auth_income = { 2024 = "123456.78" }`, a rok wybiera
   się według daty wysyłki. Gdy zeznania nie było, wpisuje się 0.
@@ -148,17 +149,22 @@ a na koniec FinishUpload. Komenda czeka na status 200 i UPO. Każda wysyłka ma 
 
 ## JPK_V7M: podgląd, import, porównanie
 
-Pliki JPK_V7M (wersje 2 i 3), np. złożone przez księgową. MF nie udostępnia ich do pobrania.
+Pliki JPK_V7M (wersje 1–3) i ich UPO, np. od księgowej. MF nie udostępnia ich do pobrania.
 
 ```sh
 pltax jpk show plik.xml [--rows]      # deklaracja + ewidencja, kontrola sum (bez importu)
-pltax jpk import pliki/*.xml          # do bazy + kopia w data/<env>/<nip>/jpk/; korekta zastępuje złożenie
-pltax jpk list
+pltax jpk import pliki/*.xml          # JPK i UPO do bazy + kopie w data/<env>/<nip>/jpk/ i jpk/upo/
+pltax jpk list                        # pliki, UPO, obowiązujący plik okresu (*)
 pltax jpk compare [--period YYYY-MM]  # różnice z fakturami z KSeF i decyzjami VAT
 pltax jpk compare --adopt [--missing-as-zero]   # przejmij okresy / procent / ŚT z JPK jako decyzje ręczne
 ```
 
-Dopasowanie po numerze KSeF, a bez niego po NIP-ie i numerze dokumentu. JPK nie zawiera procentu odliczenia:
+UPO łączy się z plikiem po SHA-256 z pola `SkrotDokumentu` (część w nawiasach kwadratowych), więc kolejność importu
+nie ma znaczenia. Programy księgowe zapisują plik przy każdym wygenerowaniu, a do urzędu idzie jeden. Dlatego
+obowiązujący plik okresu to najpóźniej wytworzony plik z UPO. Gdy okres nie ma żadnego UPO, obowiązuje najpóźniej
+wytworzony plik (oznaczony w `jpk list` jako „bez UPO”). UPO z TEST nie wejdzie do bazy prod.
+
+Dopasowanie po numerze KSeF, a bez niego po NIP-ie i numerze dokumentu (bez odstępów i wielkości liter). JPK nie zawiera procentu odliczenia:
 wynika on z ilorazu VAT w JPK i VAT faktury (100%, 50%, inaczej "odliczenie kwotowe", którego model jeszcze
 nie obsługuje). Faktura nieobecna we wszystkich JPK z okna odliczenia (okres + 3 miesiące) to u księgowej 0%.
 
@@ -174,6 +180,7 @@ data/<env>/<nip>/
   outbox/              wygenerowane faktury i pliki JPK
   upo/                 UPO faktur wysłanych do KSeF
   jpk/                 archiwum zaimportowanych JPK
+  jpk/upo/             UPO zaimportowanych i wysłanych JPK
   jpk/send/            wysyłki JPK: metadane, zaszyfrowane części, state.json, UPO.xml
   secrets/             certyfikat, klucz, token KSeF, tokeny JWT (0600)
 ```
@@ -197,6 +204,7 @@ data/<env>/<nip>/
 - `pltax/jpk/v7.py` — parser JPK_V7M (niezależny od przestrzeni nazw)
 - `pltax/jpk/generate.py` — generator JPK_V7M(3) z bazy (schematy XSD w `jpk/schemas/`)
 - `pltax/jpk/ledger.py` — import, obowiązujący plik okresu, porównanie z KSeF, przejmowanie decyzji
+- `pltax/jpk/upo.py` — odczyt UPO z bramki JPK (numer referencyjny, SHA-256 pliku, okres)
 - `pltax/jpk/upload.py` — bramka JPK: paczka (ZIP, AES, RSA), metadane InitUpload, AuthData, podpis, wysyłka, status
 - `pltax/store.py` — SQLite
 - `pltax/cli.py` — komendy

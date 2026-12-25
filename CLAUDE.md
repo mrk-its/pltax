@@ -54,7 +54,8 @@ python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'   # Python ≥3.12 (l
 ```
 src/pltax/
   cli.py              komendy
-  store.py            SQLite: invoices, invoice_roles, sync_state, purchase_classifications, jpk_filings, jpk_rows
+  store.py            SQLite: invoices, invoice_roles, sync_state, purchase_classifications, jpk_filings, jpk_rows,
+                      jpk_upos
   ksef/env.py         środowiska test/demo/prod
   ksef/http.py        KsefHttp (Bearer, retry 429, Problem Details), KsefError
   ksef/auth.py        challenge -> XAdES albo token KSeF -> status -> redeem/refresh; TokenStore
@@ -67,14 +68,15 @@ src/pltax/
   ksef/testcert.py    losowy NIP i certyfikat samopodpisany (tylko TEST)
   ksef/tokens.py      tokeny KSeF (rev2)
   vat/purchases.py    reguły (TOML), decyzje, okres odliczenia, przegląd okresu
-  jpk/v7.py           parser JPK_V7M(2/3), niezależny od przestrzeni nazw
+  jpk/v7.py           parser JPK_V7M(1/2/3), niezależny od przestrzeni nazw
   jpk/ledger.py       import, plik obowiązujący w okresie, porównanie z bazą, adopt
   jpk/generate.py     generator JPK_V7M(3) + walidacja XSD (jpk/schemas/, z crd.gov.pl)
+  jpk/upo.py          UPO bramki JPK: SkrotDokumentu -> SHA-256 pliku
   jpk/upload.py       bramka JPK (e-dokumenty.mf.gov.pl): paczka, InitUpload, AuthData, XAdES, Put Blob, Status/UPO
 ```
 
 Dane lokalne (w `.gitignore`) w katalogu `data/<env>/<nip>/` obejmują: `invoices.sqlite3`, `purchase-rules.toml`,
-`xml/`, `documents/` (PDF faktur spoza KSeF), `jpk/` (archiwum JPK), `upo/`, `outbox/` i `secrets/`.
+`xml/`, `documents/` (PDF faktur spoza KSeF), `jpk/` (archiwum JPK, w `jpk/upo/` ich UPO), `upo/`, `outbox/` i `secrets/`.
 
 ### Pułapki w modelu danych
 
@@ -124,6 +126,10 @@ Dane lokalne (w `.gitignore`) w katalogu `data/<env>/<nip>/` obejmują: `invoice
   co części; TEST to przyjmuje.
 - TEST przyjmuje XAdES z certyfikatem samopodpisanym (`TINPL-<nip>`) i zwraca UPO. AuthData weryfikuje
   merytorycznie: fikcyjny NIP daje kod 419 „Dane niezgodne z prawdą”, a nie 417 czy 418 (format jest dobry).
+- UPO: `SkrotDokumentu` ma postać `X=[Y=]` (starsze: samo `[Y=]`). `Y` to SHA-256 (Base64) wysłanego pliku, bajt w
+  bajt (sprawdzone na archiwum księgowej). `X` to coś innego (w 2024 SHA-1), nie porównuj go.
+- Comarch zapisuje plik przy każdym wygenerowaniu, więc w okresie bywa kilka wersji, a złożona jest jedna. Plik
+  obowiązujący = ostatni z UPO; bez UPO tylko „ostatni”, czyli niepewny.
 - Status: 1xx i 3xx oznaczają przetwarzanie, 200 to UPO w polu `Upo`, a 4xx to błąd. Duplikat pliku (ten sam
   SHA-256) bramka odrzuca kodem 170 albo 407.
 

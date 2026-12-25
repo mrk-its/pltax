@@ -9,9 +9,13 @@ Wnioski z wiersza zakupu (JPK nie ma pola "procent odliczenia"):
   inna kwota                      -> odliczenie kwotowe (model 0/50/100 go nie wyraża; tylko raport)
   K_40/K_41 > 0                   -> środek trwały
   brak faktury we wszystkich JPK z okna odliczenia -> u księgowej 0%
+
+Plik obowiązujący w okresie: najpóźniej wytworzony spośród plików z UPO (faktycznie złożonych), a gdy okres
+nie ma żadnego UPO, najpóźniej wytworzony w ogóle (np. świeży plik od księgowej, którego UPO jeszcze nie ma).
 """
 
 import json
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -21,6 +25,7 @@ from pathlib import Path
 
 from ..store import InvoiceStore
 from ..vat import purchases
+from . import upo as upo_mod
 from . import v7
 
 TOLERANCE = Decimal("0.02")
@@ -61,12 +66,61 @@ def import_file(store: InvoiceStore, path: Path, archive_dir: Path, *, expected_
     return jpk, True
 
 
+FILINGS_WITH_UPO = """
+    SELECT f.*, u.reference AS upo_reference, u.received_at AS upo_received_at
+    FROM jpk_filings f
+    LEFT JOIN jpk_upos u ON u.reference = (
+        SELECT reference FROM jpk_upos WHERE document_sha256 = f.sha256 AND accepted = 1
+        ORDER BY received_at LIMIT 1)
+"""
+
+
+def filings(store: InvoiceStore) -> list[sqlite3.Row]:
+    """Wszystkie pliki z kolumnami upo_reference/upo_received_at (NULL = brak UPO)."""
+    return list(store.db.execute(FILINGS_WITH_UPO + " ORDER BY f.period, f.created_at, f.id"))
+
+
 def effective_filings(store: InvoiceStore) -> dict[str, sqlite3.Row]:
-    """Okres -> obowiązujący plik (najpóźniej wytworzony; korekta zastępuje złożenie)."""
+    """Okres -> obowiązujący plik: najpóźniej wytworzony z UPO, a bez UPO w okresie najpóźniej wytworzony."""
     out: dict[str, sqlite3.Row] = {}
-    for f in store.db.execute("SELECT * FROM jpk_filings ORDER BY period, created_at, id"):
-        out[f["period"]] = f
+    for f in filings(store):
+        cur = out.get(f["period"])
+        if cur is None or f["upo_reference"] or not cur["upo_reference"]:
+            out[f["period"]] = f
     return out
+
+
+def import_upo(store: InvoiceStore, path: Path, archive_dir: Path, *, expected_nip: str | None = None,
+               allow_test: bool = False) -> tuple[upo_mod.Upo, sqlite3.Row | None, bool]:
+    """Zapisuje UPO (i kopię do archive_dir). Zwraca (UPO, potwierdzony plik z bazy albo None, czy nowe)."""
+    data = path.read_bytes()
+    u = upo_mod.parse(data)
+    if u.is_test and not allow_test:
+        raise ValueError(f"{path}: UPO ze środowiska testowego ({u.receiver})")
+    if expected_nip and u.nip and u.nip != expected_nip:
+        raise ValueError(f"{path}: UPO dla NIP {u.nip}, a pracujesz w kontekście {expected_nip}")
+    new = store.db.execute("SELECT 1 FROM jpk_upos WHERE reference = ?", (u.reference,)).fetchone() is None
+    if new:
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        target = archive_dir / f"UPO_{u.period or 'okres-nieznany'}_{u.reference}.xml"
+        shutil.copyfile(path, target)
+        with store.db:
+            store.db.execute(
+                "INSERT INTO jpk_upos (reference, document_sha256, received_at, receiver, structure, period, purpose, "
+                "nip, accepted, file_path, imported_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (u.reference, u.document_sha256, u.received_at, u.receiver, u.structure, u.period, u.purpose,
+                 u.nip, int(u.accepted), str(target), datetime.now(timezone.utc).isoformat(timespec="seconds")),
+            )
+    filing = None
+    if u.document_sha256:
+        filing = store.db.execute(FILINGS_WITH_UPO + " WHERE f.sha256 = ?", (u.document_sha256,)).fetchone()
+    return u, filing, new
+
+
+def confirmed_filing(store: InvoiceStore, period: str) -> sqlite3.Row | None:
+    """Plik obowiązujący w okresie, o ile ma UPO (czyli okres jest złożony)."""
+    f = effective_filings(store).get(period)
+    return f if f is not None and f["upo_reference"] else None
 
 
 def _rows(store: InvoiceStore, filing_id: int, kind: str) -> list[dict]:
@@ -109,7 +163,7 @@ def compare(store: InvoiceStore, periods: list[str] | None = None) -> Report:
     rep = Report(periods=sorted(p for p in filings if not periods or p in periods))
     local = purchases.purchases(store)
     by_ksef = {r["ksef_number"]: r for r in local}
-    by_doc = {(r["seller_nip"], r["invoice_number"].strip()): r for r in local}
+    by_doc = {doc_key(r["seller_nip"], r["invoice_number"]): r for r in local}
     seen_anywhere: set[str] = set()
 
     # numery KSeF z wszystkich obowiązujących plików (do wykrywania odliczeń w innym okresie)
@@ -145,7 +199,15 @@ def compare(store: InvoiceStore, periods: list[str] | None = None) -> Report:
 def _match(jr: dict, by_ksef: dict, by_doc: dict) -> sqlite3.Row | None:
     if jr["ksef_number"] and jr["ksef_number"] in by_ksef:
         return by_ksef[jr["ksef_number"]]
-    return by_doc.get((jr["counterparty_nip"], (jr["document_number"] or "").strip()))
+    return by_doc.get(doc_key(jr["counterparty_nip"], jr["document_number"]))
+
+
+def doc_key(nip: str | None, number: str | None) -> tuple[str, str]:
+    """Klucz dopasowania po numerze dokumentu: bez odstępów i wielkości liter.
+
+    Księgowa wpisuje numery ręcznie (np. „F3874/4491/26” zamiast „F 3874/4491/26” z KSeF).
+    """
+    return (nip or "").strip(), re.sub(r"\s+", "", number or "").upper()
 
 
 def _purchase_match(store, period: str, jr: dict, inv: sqlite3.Row) -> PurchaseMatch:
@@ -182,10 +244,14 @@ def infer_pct(jpk_vat: Decimal, invoice_vat: Decimal) -> int | None:
 def _compare_sales(store: InvoiceStore, period: str, f: sqlite3.Row) -> list[str]:
     out = []
     local = {r["ksef_number"]: r for r in store.list(subject_type="Subject1")}
+    by_number = {doc_key(None, r["invoice_number"])[1]: k for k, r in local.items()}
     for jr in _rows(store, f["id"], "sale"):
         vat = sum((jr["amounts"].get(k, Decimal(0)) for k in v7.SALES_VAT_PLUS), Decimal(0)) - \
               sum((jr["amounts"].get(k, Decimal(0)) for k in v7.SALES_VAT_MINUS), Decimal(0))
-        inv = local.pop(jr["ksef_number"], None) if jr["ksef_number"] else None
+        if jr["ksef_number"]:
+            inv = local.pop(jr["ksef_number"], None)
+        else:  # faktura spoza KSeF: dopasowanie po numerze
+            inv = local.pop(by_number.get(doc_key(None, jr["document_number"])[1], ""), None)
         if inv is None:
             if jr["ksef_number"]:
                 out.append(f"{period}: sprzedaż {jr['document_number']} ({jr['ksef_number']}) jest w JPK, brak w KSeF/bazie")
@@ -193,13 +259,17 @@ def _compare_sales(store: InvoiceStore, period: str, f: sqlite3.Row) -> list[str
         if abs(vat - Decimal(str(inv["vat_amount"] or 0))) > TOLERANCE:
             out.append(f"{period}: sprzedaż {jr['document_number']}: VAT w JPK {vat}, na fakturze {inv['vat_amount']:.2f}")
     for inv in local.values():
-        if inv["issue_date"][:7] == period and not _in_any_sales(store, inv["ksef_number"]):
+        if inv["issue_date"][:7] == period and not _in_any_sales(store, inv):
             out.append(f"{period}: faktura sprzedaży {inv['invoice_number']} ({inv['ksef_number']}) nie występuje w żadnym JPK")
     return out
 
 
-def _in_any_sales(store, ksef_number: str) -> bool:
-    return store.db.execute("SELECT 1 FROM jpk_rows WHERE kind = 'sale' AND ksef_number = ?", (ksef_number,)).fetchone() is not None
+def _in_any_sales(store, inv: sqlite3.Row) -> bool:
+    number = doc_key(None, inv["invoice_number"])[1]
+    for r in store.db.execute("SELECT ksef_number, document_number FROM jpk_rows WHERE kind = 'sale'"):
+        if r["ksef_number"] == inv["ksef_number"] or (not r["ksef_number"] and doc_key(None, r["document_number"])[1] == number):
+            return True
+    return False
 
 
 def _check_declaration(store: InvoiceStore, period: str, f: sqlite3.Row) -> list[str]:
